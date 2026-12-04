@@ -56,7 +56,8 @@
 #include <stdint.h>
 
 /* Порт для каждого канала: индекс = channel_id */
-static const uint16_t TCP_SERVER_PORT[NUM_CHANNELS] = { 2001U, 2002U };
+// static const uint16_t TCP_SERVER_PORT[NUM_CHANNELS] = { 2001U, 2002U };
+static const uint16_t TCP_SERVER_PORT[NUM_CHANNELS] = { 2002U, 2001U };    //для canable поменяли
 
 /* TX-кольцо: буфер ответов в ПК (CAN -> ETH). Это направление нельзя
  * притормозить: узлы на шине не ждут. Если отправка в ПК встала (потерялся
@@ -777,6 +778,24 @@ static err_t tcp_server_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, er
     return ERR_OK;
 }
 
+static err_t tcp_server_poll(void *arg, struct tcp_pcb *pcb)
+{
+    uint8_t id = (uint8_t)(uintptr_t)arg;
+
+    if (pcb == NULL) return ERR_OK;
+    if (pcb->state != ESTABLISHED && pcb->state != CLOSE_WAIT) return ERR_OK;
+//
+//    LOG_INFO("[POLL] id=%u rcv_wnd=%u rcv_ann_wnd=%u rx_unacked=%lu refused=%p\r\n",
+//                (unsigned)id, (unsigned)pcb->rcv_wnd, (unsigned)pcb->rcv_ann_wnd,
+//                (unsigned long)g_clients[id].rx_unacked, (void*)pcb->refused_data);
+
+    /* Пока соединение живо -- это активность. Idle timeout не должен
+	 * убивать ESTABLISHED-соединение только потому, что окно открыто
+	 * и refused_data пуст. Мёртвые закроет сам lwIP по RTO. */
+	g_clients[id].last_activity_tick = osKernelGetTickCount();
+    return ERR_OK;
+}
+
 static err_t tcp_server_accept(void *arg, struct tcp_pcb *newpcb, err_t err)
 {
     /* arg здесь -- channel_id этого СЕРВЕРНОГО pcb (см. RawTcpServer_Init).
@@ -841,6 +860,7 @@ static err_t tcp_server_accept(void *arg, struct tcp_pcb *newpcb, err_t err)
     tcp_recv(newpcb, tcp_server_recv);
     tcp_err(newpcb, tcp_server_error);
     tcp_sent(newpcb, tcp_server_sent);
+    tcp_poll(newpcb, tcp_server_poll, 2);   /* раз в 1 секунду */
 
     return ERR_OK;
 }
@@ -895,8 +915,14 @@ void RawTcpServer_CheckIdleTimeout(void)
 
         if (pcb == NULL) { continue; }
 
-        if ((now - g_clients[id].last_activity_tick) > CLIENT_IDLE_TIMEOUT_MS)
+		if ((now - g_clients[id].last_activity_tick) > CLIENT_IDLE_TIMEOUT_MS)
         {
+			/* Не убиваем соединение, если в приёмном буфере ещё есть данные:
+			   значит, клиент активен, просто мы не успели обработать. */
+			if (pcb->refused_data != NULL || pcb->rcv_wnd < TCP_WND_MAX(pcb))
+			{
+				continue;
+			}
             LOG_INFO("[TCP] id=%u ch%u idle timeout -- forcing abort\r\n",
                             (unsigned)id, (unsigned)g_clients[id].channel_id);
             RawTcp_PrintClientStats(id);

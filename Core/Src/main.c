@@ -90,7 +90,8 @@ void StartDefaultTask(void *argument);
  * 1 = внутренний loopback без физической шины.
  */
 #define CAN_ONLY_DIRECT_TEST_LOOPBACK 0
-#define CAN_ONLY_DIRECT_TEST_BITRATE 500000U
+//#define CAN_ONLY_DIRECT_TEST_BITRATE 500000U
+#define CAN_ONLY_DIRECT_TEST_BITRATE 1000000U
 
 /*
  * 1 = диагностический raw-Ethernet тест (по просьбе начальника):

@@ -46,10 +46,10 @@ typedef struct
     char    data[ETH_RESP_MAX_LEN];
 } eth_resp_msg_t;
 
-typedef struct
-{
-    can_frame_t frame;
-} can_msg_t;
+//typedef struct
+//{
+//    can_frame_t frame;
+//} can_msg_t;
 
 extern osMessageQueueId_t eth_to_core_queue;
 extern osMessageQueueId_t core_to_eth_queue;

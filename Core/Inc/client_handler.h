@@ -34,4 +34,8 @@ uint32_t ClientHandler_TakeRecvCredit(uint8_t client_id);
  */
 uint32_t ClientHandler_RxRingFreeBytes(uint8_t client_id);
 
+/* Начисляет кредит для tcp_recved. Вызывается из CanTask после успешной
+ * постановки кадра в TX FIFO CAN. Потокобезопасна (osKernelLock внутри). */
+void ClientHandler_AddRecvCredit(uint8_t id, uint32_t bytes);
+
 #endif /* CLIENT_HANDLER_H */

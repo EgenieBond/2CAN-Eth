@@ -792,7 +792,7 @@ static void low_level_init(struct netif *netif)
   heth.Init.RxBuffLen = 1536;
 
   hal_eth_init_status = HAL_ETH_Init(&heth);
-
+//TODO ТУТ ДОБАВЛЕНИЯ
   /*
      * Тюнинг арбитража шины DMA — не настраивается HAL_ETH_Init()
      * автоматически, остаётся в состоянии после сброса.
@@ -817,21 +817,21 @@ static void low_level_init(struct netif *netif)
   TxConfig.Attributes   = ETH_TX_PACKETS_FEATURES_CRCPAD;
   TxConfig.ChecksumCtrl = ETH_CHECKSUM_DISABLE;
   TxConfig.CRCPadCtrl   = ETH_CRC_PAD_INSERT;
-
+//TODO !ТУТ ДОБАВЛЕНИЯ
   /* RX pool init */
   LWIP_MEMPOOL_INIT(RX_POOL);
-
+//TODO ТУТ ДОБАВЛЕНИЯ
   /* Инициализируем TX пул */
   for (uint32_t i = 0; i < ETH_TX_POOL_SIZE; i++)
   {
       g_TxPool[i].busy = 0;
   }
   g_TxPoolHead = 0;
-
+//TODO !ТУТ ДОБАВЛЕНИЯ
 #if LWIP_ARP || LWIP_ETHERNET
 
   netif->hwaddr_len = ETH_HWADDR_LEN;
-  memcpy(netif->hwaddr, g_MACAddr, 6);
+  memcpy(netif->hwaddr, g_MACAddr, 6);	//TODO ТУТ Подставить
   netif->mtu = ETH_MAX_PAYLOAD;
 
 #if LWIP_ARP
@@ -842,7 +842,7 @@ static void low_level_init(struct netif *netif)
 
   RxPktSemaphore = osSemaphoreNew(1, 0, NULL);
   TxPktSemaphore = osSemaphoreNew(1, 0, NULL);
-
+  //TODO ТУТ ДОБАВЛЕНИЯ
   if (g_ethLinkEvt == NULL)
   {
     g_ethLinkEvt = osEventFlagsNew(NULL);
@@ -866,7 +866,7 @@ static void low_level_init(struct netif *netif)
     DebugUART_Print("[ETH] ERROR: EthTxTask creation failed\r\n");
     Error_Handler();
   }
-
+  //TODO !ТУТ ДОБАВЛЕНИЯ
   memset(&attributes, 0, sizeof(attributes));
   attributes.name = "EthIf";
   attributes.stack_size = 4096;
@@ -935,7 +935,7 @@ static void low_level_init(struct netif *netif)
 
 #endif /* LWIP_ARP || LWIP_ETHERNET */
 }
-
+//TODO ТУТ ДОБАВЛЕНИЯ
 static void EthTxTask(void *argument)
 {
     LWIP_UNUSED_ARG(argument);
@@ -960,7 +960,7 @@ static void EthTxTask(void *argument)
         HAL_ETH_ReleaseTxPacket(&heth);
     }
 }
-
+//TODO !ТУТ ДОБАВЛЕНИЯ
 /**
  * @brief This function should do the actual transmission of the packet. The packet is
  * contained in the pbuf that is passed to the function. This pbuf
@@ -1126,29 +1126,57 @@ static err_t low_level_output(struct netif *netif, struct pbuf *p)
  * @return a pbuf filled with the received packet (including MAC header)
  *         NULL on memory error
    */
-static struct pbuf * low_level_input(struct netif *netif)
+//static struct pbuf * low_level_input(struct netif *netif)
+//{
+//  struct pbuf *p = NULL;
+//  LWIP_UNUSED_ARG(netif);
+//
+//  if (RxAllocStatus == RX_ALLOC_OK)
+//  {
+//    HAL_StatusTypeDef st = HAL_ETH_ReadData(&heth, (void **)&p);
+//
+//    if (st == HAL_OK)
+//    {
+//      if (p != NULL)
+//      {
+//        g_rx_read_ok_cnt++;
+//      }
+//    }
+//    else
+//    {
+//      g_rx_read_fail_cnt++;
+//    }
+//  }
+//
+//  return p;
+//}
+static struct pbuf *low_level_input(struct netif *netif)
 {
   struct pbuf *p = NULL;
   LWIP_UNUSED_ARG(netif);
 
-  if (RxAllocStatus == RX_ALLOC_OK)
-  {
-    HAL_StatusTypeDef st = HAL_ETH_ReadData(&heth, (void **)&p);
-
-    if (st == HAL_OK)
-    {
-      if (p != NULL)
-      {
-        g_rx_read_ok_cnt++;
-      }
-    }
-    else
-    {
-      g_rx_read_fail_cnt++;
-    }
+  if (RxAllocStatus != RX_ALLOC_OK) {
+    return NULL;   /* не считаем fail -- это "не сейчас" */
   }
 
-  return p;
+  HAL_StatusTypeDef st = HAL_ETH_ReadData(&heth, (void **)&p);
+
+  if (st == HAL_OK && p != NULL) {
+    g_rx_read_ok_cnt++;
+    return p;
+  }
+
+  /* Различаем "нет данных" и "ошибка".
+   * В STM32H7 HAL: если heth.RxDescList.RxDescCnt == 0 -- данных нет.
+   * Проверьте имя поля в вашей версии HAL (может быть RxDescCnt или
+   * RxDescList.RxDescCnt). */
+  if (heth.RxDescList.RxDescCnt == 0) {
+    return NULL;   /* нет данных -- нормальный выход, не fail */
+  }
+
+  /* Реальная ошибка DMA / дескриптора. */
+  g_rx_read_fail_cnt++;
+  return NULL;
 }
 
 /**
@@ -1176,6 +1204,7 @@ void ethernetif_input(void* argument)
         p = low_level_input(netif);
         if (p != NULL)
         {
+
           /* Перехват кадров теста loopback: если тест активен и у кадра
            * наш опознавательный EtherType — не отдаём его в lwIP-стек
            * (он его всё равно не распознает и просто отбросит), а сразу

@@ -24,4 +24,12 @@ typedef struct
     uint16_t Timestamp;  /* optional timestamp */
 } can_frame_t;
 
+typedef struct
+{
+    can_frame_t frame;
+    /* Добавлено для flow control ETH->CAN: */
+    uint8_t     client_id;      /* чей это кадр -- для начисления кредита */
+    uint16_t    slcan_cmd_len;  /* длина исходной команды "T...\r" (с '\r') */
+} can_msg_t;
+
 #endif /* CAN_TYPES_H */

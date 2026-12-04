@@ -1,5 +1,5 @@
 /*
- * client_handler.c
+ * client_handler.c    (вариант B + BENCH-режим, по умолчанию ВЫКЛЮЧЕН)
  *
  *  Created on: Mar 6, 2026
  *      Author: Egenie
@@ -24,12 +24,30 @@
  *  конвейеру (или отбрасывается как некорректная). raw_tcp_server.c
  *  периодически забирает кредит и вызывает tcp_recved().
  *
+ *  Обновлено (правильный flow control, вариант B):
+ *  Извлечение команды из RX-кольца разбито на три фазы:
+ *    1) PeekCmdLen  -- найти длину команды до '\r', НЕ двигая tail;
+ *    2) BuildCmdMsg -- собрать сообщение, НЕ двигая tail, БЕЗ кредита;
+ *    3) osMessageQueuePut -- попытаться положить в eth_to_core_queue;
+ *    4) CommitCmd   -- ТОЛЬКО при успехе Put: сдвинуть tail, начислить кредит.
+ *
+ *  При неудаче Put (очередь полна) -- кольцо НЕ трогаем, кредит НЕ начисляем.
+ *  На следующем тике (через 1 мс) повторяем с начала. Кольцо -- единственный
+ *  источник истины, pending_cmd НЕ используется.
+ *
  *  Почему кольцо не переполнится: неподтверждённых байт по определению
  *  не больше TCP_WND (больше ПК прислать не может). Кольцо хранит РОВНО
  *  байты TCP-потока, без разделителей: каждая команда в нём заканчивается
- *  на '\r' (в кольцо кладётся только полная строка), и граница команды
- *  находится по этому '\r'. Значит, кольцу достаточно TCP_WND байт --
- *  это проверяется при компиляции.
+ *  на '\r', и граница команды находится по этому '\r'. Значит, кольцу
+ *  достаточно TCP_WND байт -- это проверяется при компиляции.
+ *
+ *  ===== ТЕСТОВЫЙ РЕЖИМ ETH_BENCH_MODE =====
+ *  1 -- тест пропускной способности сетевой карты: команды от ПК снимаются
+ *       с RX-кольца и выбрасываются (CAN и парсер не участвуют), а плата
+ *       непрерывно шлёт строки ответа на канале ETH_BENCH_CHANNEL (порт 2002):
+ *       10-значный порядковый номер + '\r'.
+ *  0 -- обычный режим (по умолчанию).
+ *  Переключение -- только здесь (или -DETH_BENCH_MODE=1 в компиляторе).
  */
 
 #include "client_handler.h"
@@ -44,11 +62,21 @@
 #include <string.h>
 #include <stdint.h>
 
+#ifndef ETH_BENCH_MODE
+#define ETH_BENCH_MODE               0
+#endif
+
 #define CLIENT_RX_BUFFER_SIZE        128
 #define CLIENT_RX_CMD_RING_SIZE      (8U * 1024U)    /* >= TCP_WND + 1, см. _Static_assert ниже */
 #define CLIENT_RX_CMD_DRAIN_LIMIT    256
 #define CLIENT_TX_BATCH_SIZE         1024
 #define CLIENT_TX_DRAIN_LIMIT        1024
+
+#if ETH_BENCH_MODE
+#define BENCH_LINE_LEN               11U     /* 10 цифр порядкового номера + '\r' */
+#define BENCH_ROUNDS_PER_TICK        16U     /* сколько раз за тик заполняем и проталкиваем батч */
+#define ETH_BENCH_CHANNEL            1U      /* канал, на котором плата шлёт ответы (1 = порт 2002) */
+#endif
 
 #define CLIENT_USE_FAKE_SOURCE       0
 
@@ -79,9 +107,6 @@ typedef struct
      * ClientHandler -- при извлечении), поэтому только под osKernelLock. */
     volatile uint32_t recv_credit;
 
-    eth_cmd_msg_t pending_cmd;
-    uint8_t       pending_cmd_valid;
-
     /* --- передача: core_to_eth_queue -> TX-буфер -> TCP --- */
     uint8_t  tx_batch[CLIENT_TX_BATCH_SIZE];
     size_t   tx_len;
@@ -93,11 +118,16 @@ typedef struct
 
     /* --- диагностика --- */
     uint32_t dropped_rx_cmd_ring;      /* не должно случаться никогда (кольцо >= 2*TCP_WND) */
-    uint32_t dropped_eth_to_core;      /* НЕ потери: сколько раз eth_to_core была полна и команда ждала в pending_cmd */
+    uint32_t dropped_eth_to_core;      /* счётчик неудачных osMessageQueuePut (НЕ потери: команда остаётся в кольце) */
     uint32_t tcp_send_fail_count;
     uint32_t dropped_cmd_too_long;     /* ClientHandler_PushCmdToRxRing: len >= ETH_CMD_MAX_LEN */
     uint32_t dropped_line_too_long;    /* ClientHandler_InputBytes: строка длиннее rx_line_buf */
     uint32_t dropped_resp_overflow;    /* РЕАЛЬНЫЕ потери ответов: TX к ПК застрял, а pending_resp уже занят */
+
+#if ETH_BENCH_MODE
+    uint32_t bench_cmds;               /* сколько команд от ПК выброшено в тестовом режиме */
+    uint32_t bench_seq;                /* порядковый номер следующей строки ответа платы */
+#endif
 } client_slot_t;
 
 static client_slot_t g_clients[MAX_CLIENTS];
@@ -105,7 +135,7 @@ static client_slot_t g_clients[MAX_CLIENTS];
 /* ===== Кредит для tcp_recved ===== */
 
 /* Вызывать БЕЗ взятого osKernelLock. */
-static void ClientHandler_AddRecvCredit(uint8_t id, uint32_t bytes)
+void ClientHandler_AddRecvCredit(uint8_t id, uint32_t bytes)
 {
     if (bytes == 0U) { return; }
     osKernelLock();
@@ -160,14 +190,6 @@ static void ClientHandler_RxRingWriteByte(uint8_t id, uint8_t b)
     c->rx_cmd_head = (c->rx_cmd_head + 1U) % CLIENT_RX_CMD_RING_SIZE;
 }
 
-static uint8_t ClientHandler_RxRingReadByte(uint8_t id)
-{
-    client_slot_t *c = &g_clients[id];
-    uint8_t b = c->rx_cmd_ring[c->rx_cmd_tail];
-    c->rx_cmd_tail = (c->rx_cmd_tail + 1U) % CLIENT_RX_CMD_RING_SIZE;
-    return b;
-}
-
 /* Кладёт команду (строку, заканчивающуюся на \r) в кольцо. Вызывается из
  * tcpip-потока (через ClientHandler_InputBytes). Если команда отбрасывается,
  * её байты сразу кредитуются -- иначе они никогда не были бы подтверждены
@@ -212,63 +234,94 @@ static int ClientHandler_PushCmdToRxRing(uint8_t id, const char *cmd)
 
     /* Только байты команды, без разделителя: команда и так заканчивается
      * на '\r' (ClientHandler_InputBytes кладёт сюда только полные строки),
-     * по нему ClientHandler_PopCmdFromRxRing и найдёт её конец. */
+     * по нему ClientHandler_PeekCmdLen и найдёт её конец. */
     for (size_t i = 0; i < len; i++) { ClientHandler_RxRingWriteByte(id, (uint8_t)cmd[i]); }
 
     osKernelUnlock();
     return 0;
 }
 
-/* Извлекает одну команду из кольца: все байты до '\r' включительно (сам
- * '\r' остаётся частью команды -- CoreTask сравнивает с "N\r", "V\r" и
- * т.п.). Байты команды кредитуются для tcp_recved() -- место в кольце
- * освободилось. */
-static int ClientHandler_PopCmdFromRxRing(uint8_t id, eth_cmd_msg_t *out_msg)
+/* ===== Трёхфазное извлечение команды из RX-кольца (вариант B) =====
+ *
+ * Фаза 1 (Peek):   найти длину команды до '\r' включительно, НЕ двигая tail.
+ * Фаза 2 (Build):  собрать сообщение, НЕ двигая tail, БЕЗ кредита.
+ * Фаза 3 (Put):    попытаться положить в eth_to_core_queue.
+ * Фаза 4 (Commit): ТОЛЬКО при успехе Put -- сдвинуть tail, начислить кредит.
+ *
+ * При неудаче Put -- ничего не меняем, выходим. На следующем тике
+ * повторяем с начала. Кольцо -- единственный источник истины.
+ */
+
+/* Фаза 1: посмотреть длину команды (до '\r' включительно), не двигая tail.
+ * Возвращает 0 и пишет длину в *out_len, если в кольце есть полная команда;
+ * -2 если кольцо пусто; -3 если '\r' не найден в пределах ETH_CMD_MAX_LEN-1. */
+static int ClientHandler_PeekCmdLen(uint8_t id, uint32_t *out_len)
 {
+    client_slot_t *c = &g_clients[id];
     uint32_t used;
     uint32_t temp_tail;
     uint32_t cmd_len = 0;
     uint8_t  found_cr = 0;
-    client_slot_t *c = &g_clients[id];
 
-    if (out_msg == NULL) { return -1; }
-
-    memset(out_msg, 0, sizeof(*out_msg));
-    out_msg->client_id  = id;
-    out_msg->channel_id = c->channel_id;   /* прописываем канал этого клиента в саму команду */
+    if (out_len == NULL) { return -1; }
 
     osKernelLock();
 
     used = ClientHandler_RxRingUsed(id);
     if (used == 0U) { osKernelUnlock(); return -2; }
 
-    /* Сначала только смотрим (tail не двигаем): есть ли в кольце полная
-     * команда. ClientHandler_PushCmdToRxRing кладёт только команды
-     * короче ETH_CMD_MAX_LEN, поэтому '\r' обязан найтись в пределах
-     * ETH_CMD_MAX_LEN - 1 байт. */
     temp_tail = c->rx_cmd_tail;
-
     for (uint32_t i = 0; (i < used) && (i < (ETH_CMD_MAX_LEN - 1U)); i++)
     {
         uint8_t b = c->rx_cmd_ring[temp_tail];
         temp_tail = (temp_tail + 1U) % CLIENT_RX_CMD_RING_SIZE;
         cmd_len++;
-
         if (b == (uint8_t)'\r') { found_cr = 1U; break; }
     }
 
-    if (!found_cr) { osKernelUnlock(); return -3; }
-
-    for (uint32_t i = 0; i < cmd_len; i++)
-    {
-        out_msg->data[i] = (char)ClientHandler_RxRingReadByte(id);
-    }
-    out_msg->data[cmd_len] = '\0';
-
-    c->recv_credit += cmd_len;   /* ровно столько байт TCP-потока ушло из кольца */
-
     osKernelUnlock();
+
+    if (!found_cr) { return -3; }
+
+    *out_len = cmd_len;
     return 0;
+}
+
+/* Фаза 2: собрать сообщение из кольца по известной длине, НЕ двигая tail
+ * и НЕ начисляя кредит. Нужно, чтобы положить его в очередь. */
+static void ClientHandler_BuildCmdMsg(uint8_t id, uint32_t cmd_len, eth_cmd_msg_t *out_msg)
+{
+    client_slot_t *c = &g_clients[id];
+
+    memset(out_msg, 0, sizeof(*out_msg));
+    out_msg->client_id  = id;
+    out_msg->channel_id = c->channel_id;
+
+    osKernelLock();
+    {
+        uint32_t temp_tail = c->rx_cmd_tail;
+        for (uint32_t i = 0; i < cmd_len; i++)
+        {
+            out_msg->data[i] = (char)c->rx_cmd_ring[temp_tail];
+            temp_tail = (temp_tail + 1U) % CLIENT_RX_CMD_RING_SIZE;
+        }
+    }
+    osKernelUnlock();
+
+    out_msg->data[cmd_len] = '\0';
+}
+
+/* Фаза 4: команда успешно положена в eth_to_core_queue -- теперь можно
+ * сдвинуть tail и начислить кредит. Вызывать ТОЛЬКО после успешного Put. */
+static void ClientHandler_CommitCmd(uint8_t id, uint32_t cmd_len)
+{
+    client_slot_t *c = &g_clients[id];
+    osKernelLock();
+    c->rx_cmd_tail = (c->rx_cmd_tail + cmd_len) % CLIENT_RX_CMD_RING_SIZE;
+    /* recv_credit НЕ начисляем -- это сделает CanTask после успешной
+     * постановки кадра в TX FIFO CAN. (В бенче кредит начисляется отдельно,
+     * см. ClientHandler_DrainRxCmdsToCore.) */
+    osKernelUnlock();
 }
 
 static void ClientHandler_DrainRxCmdsToCore(uint8_t id)
@@ -280,28 +333,35 @@ static void ClientHandler_DrainRxCmdsToCore(uint8_t id)
     {
         eth_cmd_msg_t msg;
         osStatus_t st;
+        uint32_t cmd_len;
 
         if (moved >= CLIENT_RX_CMD_DRAIN_LIMIT) { break; }
 
-        if (c->pending_cmd_valid)
-        {
-            msg = c->pending_cmd;
-            c->pending_cmd_valid = 0;
-        }
-        else
-        {
-            if (ClientHandler_PopCmdFromRxRing(id, &msg) != 0) { break; }
-        }
+        /* Кольцо пусто? */
+        if (ClientHandler_PeekCmdLen(id, &cmd_len) != 0) { break; }
 
+#if ETH_BENCH_MODE
+        /* Тест пропускной способности: команду снимаем с кольца и выбрасываем.
+         * CAN и парсер (CoreTask) в этом режиме не участвуют. Путь через кольцо
+         * сохраняется, поэтому проверяется тот же приём, что и в боевом режиме.
+         * Кредит начисляем сразу, чтобы окно ПК не закрывалось. */
+        ClientHandler_CommitCmd(id, cmd_len);
+        ClientHandler_AddRecvCredit(id, cmd_len);
+        c->bench_cmds++;
+        moved++;
+        continue;
+#else
+        /* Собрать сообщение (без движения tail, без кредита). */
+        ClientHandler_BuildCmdMsg(id, cmd_len, &msg);
+
+        /* Попытаться положить в очередь. */
         st = osMessageQueuePut(eth_to_core_queue, &msg, 0, 0);
-
         if (st != osOK)
         {
-            c->pending_cmd = msg;
-            c->pending_cmd_valid = 1;
+            /* Очередь полна: кольцо НЕ трогаем, кредит НЕ начисляем.
+             * TCP-окно не откроется, ПК затормозит. Повторим на
+             * следующем тике (через 1 мс). */
             c->dropped_eth_to_core++;
-
-            /* Первое ожидание -- сразу в лог, дальше не чаще раза в 1000 */
             if ((c->dropped_eth_to_core == 1U) || ((c->dropped_eth_to_core % 1000U) == 0U))
             {
                 LOG_DBG("[CLIENT] id=%u ch%u eth_to_core full count=%lu rx_used=%lu\r\n",
@@ -312,7 +372,10 @@ static void ClientHandler_DrainRxCmdsToCore(uint8_t id)
             break;
         }
 
+        /* Успех: команда ушла в очередь -- сдвигаем tail и начисляем кредит. */
+        ClientHandler_CommitCmd(id, cmd_len);
         moved++;
+#endif
     }
 }
 
@@ -452,8 +515,53 @@ static int ClientHandler_TryPlacePending(client_slot_t *c, uint8_t client_id)
     return 1;
 }
 
+#if ETH_BENCH_MODE
+/* Формирует одну строку ответа: 10 цифр номера (с ведущими нулями) и '\r'.
+ * Без snprintf -- здесь тысячи строк в секунду, нужна дешёвая запись. */
+static void Bench_FormatSeq(char *dst, uint32_t seq)
+{
+    for (int i = 9; i >= 0; i--)
+    {
+        dst[i] = (char)('0' + (seq % 10U));
+        seq /= 10U;
+    }
+    dst[10] = '\r';
+}
+
+/* Дописывает строки в tx_batch, пока в батче есть место. Ничего не теряется:
+ * если TCP не уходит, батч просто остаётся полным и генерация встаёт. */
+static void Bench_FillTxBatch(client_slot_t *c)
+{
+    while ((c->tx_len + BENCH_LINE_LEN) <= CLIENT_TX_BATCH_SIZE)
+    {
+        Bench_FormatSeq((char *)&c->tx_batch[c->tx_len], c->bench_seq);
+        c->tx_len += BENCH_LINE_LEN;
+        c->bench_seq++;
+    }
+}
+#endif
+
 void ClientHandler_PollTx(void)
 {
+#if ETH_BENCH_MODE
+    /* Тестовый режим: ответы генерирует плата, из core_to_eth_queue ничего
+     * не читаем. Батч заполняем и проталкиваем несколько раз за тик, чтобы
+     * упереться в реальный предел TCP/сетевой карты, а не в osDelay(1). */
+    for (uint32_t round = 0; round < BENCH_ROUNDS_PER_TICK; round++)
+    {
+        for (uint8_t id = 0; id < MAX_CLIENTS; id++)
+        {
+            client_slot_t *c = &g_clients[id];
+            if (!c->in_use) { continue; }
+            /* Генерируем только для клиента на канале ETH_BENCH_CHANNEL (порт 2002,
+             * приёмник): ответы на порту 2001 (отправитель) никто не читает. */
+            if (c->channel_id != ETH_BENCH_CHANNEL) { continue; }
+
+            Bench_FillTxBatch(c);
+            (void)ClientHandler_FlushTxBatch(c, id);
+        }
+    }
+#else
     uint32_t drained = 0;
 
     /* 1. Сначала пристраиваем застрявшее с прошлого тика -- оно старше
@@ -535,6 +643,7 @@ void ClientHandler_PollTx(void)
             }
         }
     }
+#endif
 }
 
 void ClientHandler_ClientConnected(uint8_t client_id, uint8_t channel_id)
@@ -552,7 +661,6 @@ void ClientHandler_ClientConnected(uint8_t client_id, uint8_t channel_id)
     osKernelUnlock();
 
     c->rx_line_pos           = 0;
-    c->pending_cmd_valid     = 0;
     c->pending_resp_valid    = 0;
     c->tx_len                = 0;
     c->channel_id            = channel_id;
@@ -562,6 +670,10 @@ void ClientHandler_ClientConnected(uint8_t client_id, uint8_t channel_id)
     c->dropped_line_too_long = 0;
     c->dropped_resp_overflow = 0;
     c->tcp_send_fail_count   = 0;
+#if ETH_BENCH_MODE
+    c->bench_cmds            = 0;
+    c->bench_seq             = 0;
+#endif
     c->in_use                = 1;
 
     LOG_INFO("[CLIENT] id=%u ch%u connected, slot reset\r\n",
@@ -583,7 +695,6 @@ void ClientHandler_ClientDisconnected(uint8_t client_id)
     osKernelUnlock();
 
     c->rx_line_pos        = 0;
-    c->pending_cmd_valid  = 0;
     c->pending_resp_valid = 0;
     c->tx_len             = 0;
     c->in_use             = 0;
@@ -598,6 +709,12 @@ void ClientHandler_ClientDisconnected(uint8_t client_id)
                     (unsigned long)c->dropped_line_too_long,
                     (unsigned long)c->tcp_send_fail_count,
                     (unsigned long)c->dropped_resp_overflow);
+#if ETH_BENCH_MODE
+    LOG_INFO("[CLIENT] id=%u BENCH cmds_discarded=%lu lines_sent=%lu\r\n",
+                    (unsigned)client_id,
+                    (unsigned long)c->bench_cmds,
+                    (unsigned long)c->bench_seq);
+#endif
 }
 
 static void ClientHandlerTask(void *argument)
@@ -607,6 +724,9 @@ static void ClientHandlerTask(void *argument)
     LOG_INFO("[CLIENT] ClientHandlerTask started\r\n");
     LOG_INFO("[CLIENT] RX cmd ring size per client=%lu bytes, TCP_WND=%lu, MAX_CLIENTS=%u\r\n",
                     (unsigned long)CLIENT_RX_CMD_RING_SIZE, (unsigned long)TCP_WND, (unsigned)MAX_CLIENTS);
+#if ETH_BENCH_MODE
+    LOG_INFO("[CLIENT] *** ETH_BENCH_MODE=1: тест пропускной способности (CAN/парсер отключены) ***\r\n");
+#endif
 
 #if CLIENT_USE_FAKE_SOURCE
     FakeClientSource_Init();
@@ -632,8 +752,9 @@ static void ClientHandlerTask(void *argument)
 
         ClientHandler_PollTx();
 
-        /* Команды ушли из кольца дальше по конвейеру -- просим tcpip-поток
-         * подтвердить их байты (tcp_recved), это и открывает TCP-окно. */
+        /* Команды ушли из кольца дальше по конвейеру (или выброшены в бенче) --
+         * просим tcpip-поток подтвердить их байты (tcp_recved), это и открывает
+         * TCP-окно. */
         if (ClientHandler_AnyRecvCredit())
         {
             RawTcpServer_KickRecved();

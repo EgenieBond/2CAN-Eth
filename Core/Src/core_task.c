@@ -4,36 +4,33 @@
  *  Created on: Mar 6, 2026
  *      Author: Egenie
  *
- *  Обновлено: поддержка ДВУХ независимых физических CAN-каналов.
+ *  Поддержка ДВУХ независимых физических CAN-каналов.
  *
- *  Состояние клиента (g_client_can[]) теперь несёт channel_id --
- *  к какому физическому каналу привязан клиент (задаётся ОДИН РАЗ
- *  при подключении, по TCP-порту, на который он пришёл, и не
- *  меняется до отключения).
+ *  Состояние клиента (g_client_can[]) несёт channel_id -- к какому
+ *  физическому каналу привязан клиент (задаётся ОДИН РАЗ при подключении
+ *  по TCP-порту и не меняется до отключения).
  *
- *  Арбитраж шины (g_bus) стал МАССИВОМ -- g_bus[NUM_CHANNELS] --
- *  у каждого канала СВОЙ независимый арбитраж битрейта/режима между
- *  клиентами, привязанными именно к этому каналу. Клиент канала 0
- *  никак не пересекается и не может конфликтовать с клиентом канала 1
- *  -- это и есть суть требования "каждому клиенту -- своя шина"
- *  (просто внутри одного канала по-прежнему может быть несколько
- *  клиентов, как раньше).
+ *  Арбитраж шины (g_bus) -- массив g_bus[NUM_CHANNELS], у каждого канала
+ *  СВОЙ независимый арбитраж битрейта/режима.
  *
- *  CoreTask в основном цикле теперь вычитывает ОБЕ пары CAN-очередей
- *  (can_to_core_queues[0] и [1]) по очереди, передавая channel_id
- *  в CoreTask_HandleCanRx, чтобы рассылка ответов ушла только тем
- *  клиентам, что привязаны именно к этому каналу.
+ *  ===== FLOW CONTROL ETH -> CAN =====
  *
- *  Обновлено (flow control ETH -> CAN):
- *  - если core_to_can_queue полна, кадр больше НЕ выбрасывается с "\a":
- *    CoreTask держит команду у себя (pending_cmd) и перестаёт брать новые
- *    из eth_to_core_queue -- затор доходит до TCP-окна и тормозит ПК;
- *  - то же самое, если некуда положить ответ "Z\r" (core_to_eth_queue
- *    полна) -- иначе кадр ушёл бы на шину, а подтверждение потерялось;
- *  - CAN RX не вычитывается из can_to_core_queues, пока в core_to_eth_queue
- *    нет места под рассылку -- кадр ждёт в can_to_core_queue, а не
- *    теряется здесь (CoreTask -- единственный писатель core_to_eth_queue,
- *    поэтому проверка места заранее надёжна).
+ *  Кадр из eth_to_core_queue обрабатывается, кладётся в core_to_can_queue
+ *  и ЖДЁТ, пока CanTask его не заберёт. CanTask забирает кадр ТОЛЬКО
+ *  когда в TX FIFO CAN есть место (см. can_task.c). Кредит клиенту
+ *  начисляется ТОЛЬКО после успешной постановки в TX FIFO CAN.
+ *
+ *  Если core_to_can_queue полна -- команда НЕ выбрасывается, а висит в
+ *  pending_cmd, новые из eth_to_core_queue НЕ берутся. Затор доходит до
+ *  TCP-окна и тормозит ПК.
+ *
+ *  Если некуда положить ответ "Z\r" (core_to_eth_queue полна) -- тоже
+ *  back-pressure: возвращаем CORE_CMD_RETRY, команда висит в pending_cmd.
+ *  Это нужно, чтобы кадр не ушёл на шину, а подтверждение потерялось.
+ *
+ *  CAN RX не вычитывается из can_to_core_queues, пока в core_to_eth_queue
+ *  нет места под рассылку -- кадр ждёт в can_to_core_queue, а не
+ *  теряется здесь.
  */
 
 #include "core_task.h"
@@ -57,10 +54,10 @@ static osThreadId_t coreTaskHandle = NULL;
 
 typedef struct
 {
-    uint8_t         channel_id;    /* канал, к которому привязан клиент -- задаётся один раз при подключении */
+    uint8_t         channel_id;
     uint8_t         bitrate_code;
     uint32_t        bitrate_bps;
-    core_can_mode_t mode;           /* CLOSED, пока клиент сам не открыл канал */
+    core_can_mode_t mode;
 } client_can_state_t;
 
 static client_can_state_t g_client_can[MAX_CLIENTS];
@@ -76,15 +73,16 @@ static can_bus_state_t g_bus[NUM_CHANNELS];
 
 typedef enum
 {
-    CORE_CMD_DONE  = 0,   /* команда обработана, ответ отправлен */
-    CORE_CMD_RETRY = 1    /* некуда положить кадр/ответ -- ничего не сделано, повторить позже */
+    CORE_CMD_DONE  = 0,
+    CORE_CMD_RETRY = 1
 } core_cmd_result_t;
 
-/* Сколько максимум держим одну команду в ожидании места.
- * При нормальной перегрузке слот освобождается каждые ~0.2 мс (1 кадр на 1 Мбит/с),
- * так что 500 мс -- это уже не back-pressure, а авария шины.
- * (Предполагается configTICK_RATE_HZ = 1000, т.е. 1 тик = 1 мс.) */
-#define CORE_PENDING_MAX_MS   500U
+/* Таймаут pending_cmd. При нормальной работе CAN FIFO освобождается за
+ * ~200 мкс (1 кадр при 1 Мбит/с), так что 500 мс -- это уже авария шины
+ * (bus-off, нет партнёра). Увеличен до 30 с, чтобы НЕ отбрасывать кадры
+ * при временных заторах. При настоящей аварии сработает детектор
+ * bus-off в CanTask (или idle timeout закроет соединение). */
+#define CORE_PENDING_MAX_MS   30000U
 
 static uint32_t g_core_to_can_backpressure[NUM_CHANNELS];
 static uint32_t g_core_to_eth_backpressure = 0;
@@ -101,19 +99,21 @@ static void CoreTask_PrintBitrate(const char *prefix, uint8_t bitrate_code, uint
     }
 }
 
-static void CoreTask_SendResponse(const eth_resp_msg_t *resp)
+/* Возвращает 0 при успехе, -1 если очередь полна (back-pressure). */
+static int CoreTask_SendResponse(const eth_resp_msg_t *resp)
 {
     if (osMessageQueuePut(core_to_eth_queue, resp, 0, 0) != osOK)
     {
-        static uint32_t core_to_eth_full_count = 0;
-        core_to_eth_full_count++;
+        g_core_to_eth_backpressure++;
         EventLog_Add(EVLOG_CORE_TO_ETH_DROP, EVLOG_SRC_CLIENT(resp->client_id), 1U);
-        if ((core_to_eth_full_count == 1U) || ((core_to_eth_full_count % 200U) == 0U))
+        if ((g_core_to_eth_backpressure == 1U) || ((g_core_to_eth_backpressure % 1000U) == 0U))
         {
-            LOG_DBG("[CORE] ERROR: core_to_eth_queue full (count=%lu)\r\n",
-                            (unsigned long)core_to_eth_full_count);
+            LOG_DBG("[CORE] back-pressure: core_to_eth_queue full (events=%lu)\r\n",
+                            (unsigned long)g_core_to_eth_backpressure);
         }
+        return -1;
     }
+    return 0;
 }
 
 static void CoreTask_SetFrameAck(const can_frame_t *frame, eth_resp_msg_t *resp)
@@ -128,11 +128,6 @@ static void CoreTask_SetFrameAck(const can_frame_t *frame, eth_resp_msg_t *resp)
     }
 }
 
-/*
- * Пытается открыть канал для клиента id в режиме desired_mode.
- * Использует g_client_can[id].channel_id, чтобы понять, с каким
- * физическим каналом (и с чьим арбитражом в g_bus[]) работать.
- */
 static int CoreTask_TryOpenChannel(uint8_t id, core_can_mode_t desired_mode, eth_resp_msg_t *resp)
 {
     client_can_state_t *cs = &g_client_can[id];
@@ -256,19 +251,19 @@ static core_cmd_result_t CoreTask_HandleEthCommand(const eth_cmd_msg_t *cmd_msg)
         return CORE_CMD_DONE;
     }
 
-    resp.channel_id = g_client_can[id].channel_id;   /* для справки/диагностики в ответе */
+    resp.channel_id = g_client_can[id].channel_id;
 
     if (strcmp(cmd_msg->data, "N\r") == 0)
     {
         snprintf(resp.data, sizeof(resp.data), NETCAN_SERIAL_RESPONSE);
-        CoreTask_SendResponse(&resp);
+        if (CoreTask_SendResponse(&resp) != 0) { return CORE_CMD_RETRY; }
         return CORE_CMD_DONE;
     }
 
     if (strcmp(cmd_msg->data, "V\r") == 0)
     {
         snprintf(resp.data, sizeof(resp.data), NETCAN_VERSION_RESPONSE);
-        CoreTask_SendResponse(&resp);
+        if (CoreTask_SendResponse(&resp) != 0) { return CORE_CMD_RETRY; }
         return CORE_CMD_DONE;
     }
 
@@ -276,8 +271,10 @@ static core_cmd_result_t CoreTask_HandleEthCommand(const eth_cmd_msg_t *cmd_msg)
     {
         LOG_DBG("[CORE] id=%u parse ERROR: unsupported or invalid command\r\n", (unsigned)id);
         snprintf(resp.data, sizeof(resp.data), "\a");
+        if (CoreTask_SendResponse(&resp) != 0) { return CORE_CMD_RETRY; }
+        return CORE_CMD_DONE;
     }
-    else
+
     {
         client_can_state_t *cs = &g_client_can[id];
 
@@ -328,6 +325,15 @@ static core_cmd_result_t CoreTask_HandleEthCommand(const eth_cmd_msg_t *cmd_msg)
                 memset(&can_msg, 0, sizeof(can_msg));
                 can_msg.frame = parsed.frame;
 
+                /* Заполняем поля для flow control: чей кадр и длина
+                 * исходной команды "T...\r" (для начисления кредита
+                 * в CanTask после успешной постановки в TX FIFO). */
+                can_msg.client_id = id;
+                /* cmd_msg->data -- строка "T...\r\0" (ClientHandler кладёт
+                 * '\r' и завершает '\0'). strlen вернёт длину БЕЗ '\0',
+                 * но С '\r'. Нам нужна длина с '\r' -- это и есть strlen. */
+                can_msg.slcan_cmd_len = (uint16_t)strlen(cmd_msg->data);
+
                 if (cs->mode == CORE_CAN_MODE_CLOSED)
                 {
                     snprintf(resp.data, sizeof(resp.data), "\a");
@@ -348,15 +354,13 @@ static core_cmd_result_t CoreTask_HandleEthCommand(const eth_cmd_msg_t *cmd_msg)
 #if CORE_SLCAN_STRESS_TEST_NO_CAN
                     CoreTask_SetFrameAck(&can_msg.frame, &resp);
 #else
-                    /* Подтверждение "Z\r" должно гарантированно влезть в
-                     * core_to_eth_queue: иначе кадр уйдёт на шину, а ПК так и
-                     * не узнает, что он принят. CoreTask -- единственный
-                     * писатель этой очереди, поэтому проверка места заранее
-                     * надёжна. Нет места -- тоже back-pressure, не ошибка. */
+                    /* Проверяем место в core_to_eth_queue ЗАРАНЕЕ:
+                     * подтверждение "Z\r" должно гарантированно влезть,
+                     * иначе кадр уйдёт на шину, а ПК не узнает. */
                     if (osMessageQueueGetSpace(core_to_eth_queue) == 0U)
                     {
                         g_core_to_eth_backpressure++;
-                        if ((g_core_to_eth_backpressure == 1U) || ((g_core_to_eth_backpressure % 10000U) == 0U))
+                        if ((g_core_to_eth_backpressure == 1U) || ((g_core_to_eth_backpressure % 1000U) == 0U))
                         {
                             LOG_DBG("[CORE] back-pressure: core_to_eth_queue full (events=%lu)\r\n",
                                             (unsigned long)g_core_to_eth_backpressure);
@@ -366,13 +370,11 @@ static core_cmd_result_t CoreTask_HandleEthCommand(const eth_cmd_msg_t *cmd_msg)
 
                     if (osMessageQueuePut(core_to_can_queues[cs->channel_id], &can_msg, 0, 0) != osOK)
                     {
-                        /* Очередь в CAN полна -- это НЕ ошибка, а back-pressure:
-                         * ничего не отвечаем и ничего не выбрасываем, команду
-                         * держит у себя CoreTask и повторит позже. Пока она
-                         * висит, CoreTask не берёт новые из eth_to_core_queue --
-                         * так затор доходит до TCP-окна и тормозит сам ПК. */
+                        /* core_to_can_queue полна -- back-pressure:
+                         * команда висит в pending_cmd, новые не берём.
+                         * CanTask её разгребёт, когда TX FIFO освободится. */
                         uint32_t n = ++g_core_to_can_backpressure[cs->channel_id];
-                        if ((n == 1U) || ((n % 10000U) == 0U))
+                        if ((n == 1U) || ((n % 1000U) == 0U))
                         {
                             LOG_DBG("[CORE] ch%u back-pressure: core_to_can_queue full (events=%lu)\r\n",
                                             (unsigned)cs->channel_id, (unsigned long)n);
@@ -392,15 +394,10 @@ static core_cmd_result_t CoreTask_HandleEthCommand(const eth_cmd_msg_t *cmd_msg)
         }
     }
 
-    CoreTask_SendResponse(&resp);
+    if (CoreTask_SendResponse(&resp) != 0) { return CORE_CMD_RETRY; }
     return CORE_CMD_DONE;
 }
 
-/*
- * Кадр реально пришёл с шины канала channel_id -- рассылаем ТОЛЬКО
- * тем клиентам, кто привязан ИМЕННО к этому каналу И сам открыл его
- * (mode != CLOSED).
- */
 static void CoreTask_HandleCanRx(uint8_t channel_id, const can_msg_t *can_msg)
 {
     char formatted[ETH_RESP_MAX_LEN];
@@ -432,14 +429,10 @@ static void CoreTask_HandleCanRx(uint8_t channel_id, const can_msg_t *can_msg)
         resp.channel_id = channel_id;
         strncpy(resp.data, formatted, sizeof(resp.data) - 1U);
 
-        CoreTask_SendResponse(&resp);
+        (void)CoreTask_SendResponse(&resp);   /* CAN RX: если очередь полна -- кадр потерян (уже проверено GetSpace) */
     }
 }
 
-/*
- * Вызывать из raw_tcp_server.c сразу после выделения клиенту слота --
- * channel_id определяется тем, на какой TCP-порт пришло подключение.
- */
 void CoreTask_ClientConnected(uint8_t client_id, uint8_t channel_id)
 {
     if (client_id >= MAX_CLIENTS) { return; }
@@ -451,12 +444,6 @@ void CoreTask_ClientConnected(uint8_t client_id, uint8_t channel_id)
     g_client_can[client_id].mode         = CORE_CAN_MODE_CLOSED;
 }
 
-/*
- * Вызывать из raw_tcp_server.c при потере клиента -- кладёт
- * синтетическую команду "C\r" от имени этого клиента, чтобы закрытие
- * (и, возможно, физическая остановка канала, если это был последний
- * открывший) прошло через штатный, однопоточный путь в CoreTask.
- */
 void CoreTask_NotifyClientGone(uint8_t client_id)
 {
     eth_cmd_msg_t msg;
@@ -479,10 +466,6 @@ static void CoreTask(void *argument)
     can_msg_t can_msg;
     static uint32_t heartbeat_processed = 0;
 
-    /* Команда, которую не удалось обработать (нет места в core_to_can_queue
-     * или в core_to_eth_queue). Пока она есть, новые команды из
-     * eth_to_core_queue НЕ берём -- это и создаёт back-pressure вплоть до
-     * TCP-окна. */
     static eth_cmd_msg_t pending_cmd;
     static uint8_t       pending_cmd_valid = 0;
     static uint32_t      pending_since_tick = 0;
@@ -531,15 +514,15 @@ static void CoreTask(void *argument)
             }
             else if ((osKernelGetTickCount() - pending_since_tick) > CORE_PENDING_MAX_MS)
             {
-                /* Места нет слишком долго (шина без ACK, bus-off...) --
-                 * это авария, а не перегрузка. Отбрасываем с BELL, чтобы не
-                 * заблокировать навсегда всех клиентов (включая их "C\r"). */
+                /* Места нет слишком долго -- авария шины (bus-off, нет
+                 * партнёра). Отбрасываем с BELL, чтобы не заблокировать
+                 * навсегда всех клиентов. */
                 eth_resp_msg_t resp;
                 memset(&resp, 0, sizeof(resp));
                 resp.client_id  = pending_cmd.client_id;
                 resp.channel_id = pending_cmd.channel_id;
                 snprintf(resp.data, sizeof(resp.data), "\a");
-                CoreTask_SendResponse(&resp);
+                (void)CoreTask_SendResponse(&resp);
 
                 pending_cmd_valid = 0;
                 pending_timeout_drops++;
@@ -584,10 +567,8 @@ static void CoreTask(void *argument)
         }
 
         /* 3. CAN RX обслуживается ВСЕГДА, даже когда ETH-вход заторможен.
-         * Но кадр забираем из can_to_core_queue, только если в
-         * core_to_eth_queue есть место под рассылку всем клиентам канала:
-         * иначе он потерялся бы здесь, а так подождёт в can_to_core_queue
-         * (её переполнение честно видно в счётчике queue_drop у CanTask). */
+         * Но кадр забираем только если в core_to_eth_queue есть место
+         * под рассылку всем клиентам канала. */
         for (uint8_t ch = 0; ch < NUM_CHANNELS; ch++)
         {
             for (uint32_t i = 0; i < 128; i++)
