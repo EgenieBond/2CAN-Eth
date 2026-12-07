@@ -21,6 +21,7 @@ C_SRCS += \
 ../Core/Src/raw_tcp_client.c \
 ../Core/Src/raw_tcp_server.c \
 ../Core/Src/slcan_parser.c \
+../Core/Src/stat_server.c \
 ../Core/Src/stm32h7xx_hal_msp.c \
 ../Core/Src/stm32h7xx_it.c \
 ../Core/Src/syscalls.c \
@@ -44,6 +45,7 @@ OBJS += \
 ./Core/Src/raw_tcp_client.o \
 ./Core/Src/raw_tcp_server.o \
 ./Core/Src/slcan_parser.o \
+./Core/Src/stat_server.o \
 ./Core/Src/stm32h7xx_hal_msp.o \
 ./Core/Src/stm32h7xx_it.o \
 ./Core/Src/syscalls.o \
@@ -67,6 +69,7 @@ C_DEPS += \
 ./Core/Src/raw_tcp_client.d \
 ./Core/Src/raw_tcp_server.d \
 ./Core/Src/slcan_parser.d \
+./Core/Src/stat_server.d \
 ./Core/Src/stm32h7xx_hal_msp.d \
 ./Core/Src/stm32h7xx_it.d \
 ./Core/Src/syscalls.d \
@@ -81,7 +84,7 @@ Core/Src/%.o Core/Src/%.su Core/Src/%.cyclo: ../Core/Src/%.c Core/Src/subdir.mk
 clean: clean-Core-2f-Src
 
 clean-Core-2f-Src:
-	-$(RM) ./Core/Src/can_task.cyclo ./Core/Src/can_task.d ./Core/Src/can_task.o ./Core/Src/can_task.su ./Core/Src/client_handler.cyclo ./Core/Src/client_handler.d ./Core/Src/client_handler.o ./Core/Src/client_handler.su ./Core/Src/core_task.cyclo ./Core/Src/core_task.d ./Core/Src/core_task.o ./Core/Src/core_task.su ./Core/Src/debug_uart.cyclo ./Core/Src/debug_uart.d ./Core/Src/debug_uart.o ./Core/Src/debug_uart.su ./Core/Src/eth_app.cyclo ./Core/Src/eth_app.d ./Core/Src/eth_app.o ./Core/Src/eth_app.su ./Core/Src/eth_events.cyclo ./Core/Src/eth_events.d ./Core/Src/eth_events.o ./Core/Src/eth_events.su ./Core/Src/eth_loopback_test.cyclo ./Core/Src/eth_loopback_test.d ./Core/Src/eth_loopback_test.o ./Core/Src/eth_loopback_test.su ./Core/Src/eth_raw_test.cyclo ./Core/Src/eth_raw_test.d ./Core/Src/eth_raw_test.o ./Core/Src/eth_raw_test.su ./Core/Src/ethernet_task.cyclo ./Core/Src/ethernet_task.d ./Core/Src/ethernet_task.o ./Core/Src/ethernet_task.su ./Core/Src/event_log.cyclo ./Core/Src/event_log.d ./Core/Src/event_log.o ./Core/Src/event_log.su ./Core/Src/fake_client_source.cyclo ./Core/Src/fake_client_source.d ./Core/Src/fake_client_source.o ./Core/Src/fake_client_source.su ./Core/Src/freertos.cyclo ./Core/Src/freertos.d ./Core/Src/freertos.o ./Core/Src/freertos.su ./Core/Src/main.cyclo ./Core/Src/main.d ./Core/Src/main.o ./Core/Src/main.su ./Core/Src/raw_tcp_client.cyclo ./Core/Src/raw_tcp_client.d ./Core/Src/raw_tcp_client.o ./Core/Src/raw_tcp_client.su ./Core/Src/raw_tcp_server.cyclo ./Core/Src/raw_tcp_server.d ./Core/Src/raw_tcp_server.o ./Core/Src/raw_tcp_server.su ./Core/Src/slcan_parser.cyclo ./Core/Src/slcan_parser.d ./Core/Src/slcan_parser.o ./Core/Src/slcan_parser.su ./Core/Src/stm32h7xx_hal_msp.cyclo ./Core/Src/stm32h7xx_hal_msp.d ./Core/Src/stm32h7xx_hal_msp.o ./Core/Src/stm32h7xx_hal_msp.su ./Core/Src/stm32h7xx_it.cyclo ./Core/Src/stm32h7xx_it.d ./Core/Src/stm32h7xx_it.o ./Core/Src/stm32h7xx_it.su ./Core/Src/syscalls.cyclo ./Core/Src/syscalls.d ./Core/Src/syscalls.o ./Core/Src/syscalls.su ./Core/Src/sysmem.cyclo ./Core/Src/sysmem.d ./Core/Src/sysmem.o ./Core/Src/sysmem.su ./Core/Src/system_stm32h7xx.cyclo ./Core/Src/system_stm32h7xx.d ./Core/Src/system_stm32h7xx.o ./Core/Src/system_stm32h7xx.su
+	-$(RM) ./Core/Src/can_task.cyclo ./Core/Src/can_task.d ./Core/Src/can_task.o ./Core/Src/can_task.su ./Core/Src/client_handler.cyclo ./Core/Src/client_handler.d ./Core/Src/client_handler.o ./Core/Src/client_handler.su ./Core/Src/core_task.cyclo ./Core/Src/core_task.d ./Core/Src/core_task.o ./Core/Src/core_task.su ./Core/Src/debug_uart.cyclo ./Core/Src/debug_uart.d ./Core/Src/debug_uart.o ./Core/Src/debug_uart.su ./Core/Src/eth_app.cyclo ./Core/Src/eth_app.d ./Core/Src/eth_app.o ./Core/Src/eth_app.su ./Core/Src/eth_events.cyclo ./Core/Src/eth_events.d ./Core/Src/eth_events.o ./Core/Src/eth_events.su ./Core/Src/eth_loopback_test.cyclo ./Core/Src/eth_loopback_test.d ./Core/Src/eth_loopback_test.o ./Core/Src/eth_loopback_test.su ./Core/Src/eth_raw_test.cyclo ./Core/Src/eth_raw_test.d ./Core/Src/eth_raw_test.o ./Core/Src/eth_raw_test.su ./Core/Src/ethernet_task.cyclo ./Core/Src/ethernet_task.d ./Core/Src/ethernet_task.o ./Core/Src/ethernet_task.su ./Core/Src/event_log.cyclo ./Core/Src/event_log.d ./Core/Src/event_log.o ./Core/Src/event_log.su ./Core/Src/fake_client_source.cyclo ./Core/Src/fake_client_source.d ./Core/Src/fake_client_source.o ./Core/Src/fake_client_source.su ./Core/Src/freertos.cyclo ./Core/Src/freertos.d ./Core/Src/freertos.o ./Core/Src/freertos.su ./Core/Src/main.cyclo ./Core/Src/main.d ./Core/Src/main.o ./Core/Src/main.su ./Core/Src/raw_tcp_client.cyclo ./Core/Src/raw_tcp_client.d ./Core/Src/raw_tcp_client.o ./Core/Src/raw_tcp_client.su ./Core/Src/raw_tcp_server.cyclo ./Core/Src/raw_tcp_server.d ./Core/Src/raw_tcp_server.o ./Core/Src/raw_tcp_server.su ./Core/Src/slcan_parser.cyclo ./Core/Src/slcan_parser.d ./Core/Src/slcan_parser.o ./Core/Src/slcan_parser.su ./Core/Src/stat_server.cyclo ./Core/Src/stat_server.d ./Core/Src/stat_server.o ./Core/Src/stat_server.su ./Core/Src/stm32h7xx_hal_msp.cyclo ./Core/Src/stm32h7xx_hal_msp.d ./Core/Src/stm32h7xx_hal_msp.o ./Core/Src/stm32h7xx_hal_msp.su ./Core/Src/stm32h7xx_it.cyclo ./Core/Src/stm32h7xx_it.d ./Core/Src/stm32h7xx_it.o ./Core/Src/stm32h7xx_it.su ./Core/Src/syscalls.cyclo ./Core/Src/syscalls.d ./Core/Src/syscalls.o ./Core/Src/syscalls.su ./Core/Src/sysmem.cyclo ./Core/Src/sysmem.d ./Core/Src/sysmem.o ./Core/Src/sysmem.su ./Core/Src/system_stm32h7xx.cyclo ./Core/Src/system_stm32h7xx.d ./Core/Src/system_stm32h7xx.o ./Core/Src/system_stm32h7xx.su
 
 .PHONY: clean-Core-2f-Src
 

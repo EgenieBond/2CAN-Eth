@@ -14,6 +14,7 @@
 "./Core/Src/raw_tcp_client.o"
 "./Core/Src/raw_tcp_server.o"
 "./Core/Src/slcan_parser.o"
+"./Core/Src/stat_server.o"
 "./Core/Src/stm32h7xx_hal_msp.o"
 "./Core/Src/stm32h7xx_it.o"
 "./Core/Src/syscalls.o"

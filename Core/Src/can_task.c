@@ -103,6 +103,29 @@ typedef struct
     uint32_t rep_irq;
     uint32_t rep_ok;
     uint32_t rep_drop;
+
+    /* ---- Счётчики ОШИБОК CAN (добавлено) ----
+     * err_frames: все ошибочные кадры, которые узел обнаружил на шине
+     *   (аппаратный счётчик CEL в ECR, суммируется в быстром цикле).
+     *   Включает ошибки CRC, битов, стаффинга, формы и ACK.
+     * rec_now / tec_now: текущие счётчики ошибок приёма и передачи.
+     * bus_off_ev / warn_ev / passive_ev: сколько раз пришло прерывание
+     *   "bus-off" / "предупреждение" / "пассивный режим" (это СОБЫТИЯ, не опросы).
+     * pea_ev / ped_ev: ошибки протокола в арбитраже / в поле данных.
+     * fifo_lost_ev: сколько раз RX FIFO0 переполнялся и кадр был потерян
+     *   (прерывание RF0L). Это точнее, чем опрос fifo_lost_samples.
+     * state_cached: состояние узла по последнему опросу PSR
+     *   (0 ACTIVE, 1 WARNING, 2 PASSIVE, 3 BUS_OFF). */
+    volatile uint32_t err_frames;
+    volatile uint32_t rec_now;
+    volatile uint32_t tec_now;
+    volatile uint32_t bus_off_ev;
+    volatile uint32_t warn_ev;
+    volatile uint32_t passive_ev;
+    volatile uint32_t pea_ev;
+    volatile uint32_t ped_ev;
+    volatile uint32_t fifo_lost_ev;
+    volatile uint32_t state_cached;
 } can_channel_ctx_t;
 
 /* Период опроса аппаратных регистров FDCAN, мс. */
@@ -357,11 +380,40 @@ int CanTask_Open(uint8_t channel_id, core_can_mode_t mode, uint32_t bitrate_bps)
     g_channels[channel_id].err_passive_samples = 0;
     g_channels[channel_id].last_lec = 0;
 
+    g_channels[channel_id].err_frames = 0;
+    g_channels[channel_id].rec_now = 0;
+    g_channels[channel_id].tec_now = 0;
+    g_channels[channel_id].bus_off_ev = 0;
+    g_channels[channel_id].warn_ev = 0;
+    g_channels[channel_id].passive_ev = 0;
+    g_channels[channel_id].pea_ev = 0;
+    g_channels[channel_id].ped_ev = 0;
+    g_channels[channel_id].fifo_lost_ev = 0;
+    g_channels[channel_id].state_cached = 0;
+
     g_channels[channel_id].report_start_ms = osKernelGetTickCount();
     g_channels[channel_id].report_last_ms = g_channels[channel_id].report_start_ms;
     g_channels[channel_id].rep_irq = 0;
     g_channels[channel_id].rep_ok = 0;
     g_channels[channel_id].rep_drop = 0;
+
+    /* Прерывания об ошибках шины (счётчики событий). Не влияют на приём. */
+    {
+        const uint32_t err_its = FDCAN_IT_BUS_OFF |
+                                 FDCAN_IT_ERROR_WARNING |
+                                 FDCAN_IT_ERROR_PASSIVE |
+                                 FDCAN_IT_ARB_PROTOCOL_ERROR |
+                                 FDCAN_IT_DATA_PROTOCOL_ERROR |
+                                 FDCAN_IT_RX_FIFO0_MESSAGE_LOST;
+        if (HAL_FDCAN_ConfigInterruptLines(hfdcan, err_its, FDCAN_INTERRUPT_LINE0) != HAL_OK)
+        {
+            LOG_ERR("[CAN] ch%u WARNING: ConfigInterruptLines (errors) failed\r\n", (unsigned)channel_id);
+        }
+        if (HAL_FDCAN_ActivateNotification(hfdcan, err_its, 0) != HAL_OK)
+        {
+            LOG_ERR("[CAN] ch%u WARNING: ActivateNotification (errors) failed\r\n", (unsigned)channel_id);
+        }
+    }
 
     LOG_INFO("[CAN] ch%u RX notification active\r\n", (unsigned)channel_id);
     LOG_INFO("[CAN] ch%u channel opened, mode=%lu bitrate=%lu bit/s\r\n",
@@ -437,17 +489,16 @@ static void CanTask_SampleHw(uint8_t channel_id, FDCAN_HandleTypeDef *hfdcan)
     can_channel_ctx_t *ctx = &g_channels[channel_id];
     uint32_t now = osKernelGetTickCount();
     uint32_t psr;
-    uint32_t ecr;
     uint32_t rxf0s;
     uint32_t fill;
-    uint32_t rec;
-    uint32_t tec;
+    uint32_t state;
 
     if ((now - last_sample_ms[channel_id]) < HWSTAT_SAMPLE_PERIOD_MS) { return; }
     last_sample_ms[channel_id] = now;
 
+    /* ВНИМАНИЕ: ECR здесь НЕ читаем -- чтение ECR обнуляет счётчик CEL,
+     * его читает CanTask_SampleErrCounter() в быстром цикле. */
     psr = hfdcan->Instance->PSR;
-    ecr = hfdcan->Instance->ECR;
     rxf0s = hfdcan->Instance->RXF0S;
 
     ctx->hw_samples++;
@@ -464,18 +515,36 @@ static void CanTask_SampleHw(uint8_t channel_id, FDCAN_HandleTypeDef *hfdcan)
         hfdcan->Instance->IR = (1UL << 3);
     }
 
-    /* ECR: REC (бит 6..0), TEC (бит 23..16). */
-    rec = ecr & 0x7FU;
-    tec = (ecr >> 16) & 0xFFU;
-    if (rec > ctx->rec_max) { ctx->rec_max = rec; }
-    if (tec > ctx->tec_max) { ctx->tec_max = tec; }
-
     /* PSR: BO (бит 7) bus-off, EW (бит 6) error warning, EP (бит 5)
      * error passive, LEC (бит 2..0) last error code. */
     if ((psr & (1UL << 7)) != 0U) { ctx->bus_off_samples++; }
     if ((psr & (1UL << 6)) != 0U) { ctx->err_warn_samples++; }
     if ((psr & (1UL << 5)) != 0U) { ctx->err_passive_samples++; }
     ctx->last_lec = psr & 0x7U;
+
+    if ((psr & (1UL << 7)) != 0U)      { state = 3U; }
+    else if ((psr & (1UL << 5)) != 0U) { state = 2U; }
+    else if ((psr & (1UL << 6)) != 0U) { state = 1U; }
+    else                               { state = 0U; }
+    ctx->state_cached = state;
+}
+
+/* Быстрый опрос ошибок CAN: вызывается на КАЖДОЙ итерации CanTask.
+ * CEL (ECR, биты 15..8) считает ошибочные кадры и СБРАСЫВАЕТСЯ при чтении ECR.
+ * Читаем часто, чтобы счётчик (8 бит) не переполнился между опросами. */
+static void CanTask_SampleErrCounter(uint8_t channel_id, FDCAN_HandleTypeDef *hfdcan)
+{
+    can_channel_ctx_t *ctx = &g_channels[channel_id];
+    uint32_t ecr = hfdcan->Instance->ECR;
+    uint32_t cel = (ecr >> 8) & 0xFFU;
+    uint32_t rec = ecr & 0x7FU;
+    uint32_t tec = (ecr >> 16) & 0xFFU;
+
+    ctx->err_frames += cel;
+    ctx->rec_now = rec;
+    ctx->tec_now = tec;
+    if (rec > ctx->rec_max) { ctx->rec_max = rec; }
+    if (tec > ctx->tec_max) { ctx->tec_max = tec; }
 }
 
 /* Отчёт в UART раз в CAN_REPORT_PERIOD_MS: сколько кадров пришло с шины
@@ -532,7 +601,9 @@ static void CanTask(void *argument)
 
     for (;;)
     {
-        /* 0. Опрос аппаратных счётчиков (раз в 100 мс, только чтение). */
+        /* 0. Опрос аппаратных счётчиков: быстрый (ошибки, каждую итерацию)
+         *    и медленный (FIFO, состояние шины, раз в 100 мс). Только чтение. */
+        CanTask_SampleErrCounter(channel_id, hfdcan);
         CanTask_SampleHw(channel_id, hfdcan);
         CanTask_ReportPeriodic(channel_id);
 
@@ -762,4 +833,71 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
         g_channels[channel_id].rx_queue_drop_count++;
         EventLog_Add(EVLOG_CAN_RX_DROP, EVLOG_SRC_CHANNEL(channel_id), 1U);
     }
+}
+
+/* Прерывания об ошибках шины и переполнении FIFO. Вызываются HAL из
+ * HAL_FDCAN_IRQHandler. Только считаем события, ничего не меняем. */
+void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t ErrorStatusITs)
+{
+    int8_t channel_id;
+
+    if (hfdcan == NULL) { return; }
+    channel_id = ChannelIdFromHandle(hfdcan);
+    if (channel_id < 0) { return; }
+
+    can_channel_ctx_t *ctx = &g_channels[channel_id];
+
+    if ((ErrorStatusITs & FDCAN_IT_BUS_OFF) != 0U)                    { ctx->bus_off_ev++; }
+    if ((ErrorStatusITs & FDCAN_IT_ERROR_WARNING) != 0U)              { ctx->warn_ev++; }
+    if ((ErrorStatusITs & FDCAN_IT_ERROR_PASSIVE) != 0U)              { ctx->passive_ev++; }
+    if ((ErrorStatusITs & FDCAN_IT_ARB_PROTOCOL_ERROR) != 0U)         { ctx->pea_ev++; }
+    if ((ErrorStatusITs & FDCAN_IT_DATA_PROTOCOL_ERROR) != 0U)        { ctx->ped_ev++; }
+    if ((ErrorStatusITs & FDCAN_IT_RX_FIFO0_MESSAGE_LOST) != 0U)      { ctx->fifo_lost_ev++; }
+}
+
+/* Формирует строку со всеми счётчиками канала для сетевого ответа на "?".
+ * Строка заканчивается на "\r\n". Возвращает число записанных байт
+ * (0 при ошибке или если буфер мал). Вызывается из tcpip-потока: читает
+ * volatile-счётчики, которые пишут ISR и CanTask. */
+int CanTask_FormatStats(uint8_t channel_id, char *buf, size_t size)
+{
+    static const char *const state_name[4] = { "ACTIVE", "WARNING", "PASSIVE", "BUS_OFF" };
+    can_channel_ctx_t *ctx;
+    int n;
+
+    if ((buf == NULL) || (size == 0U) || (channel_id >= NUM_CHANNELS)) { return 0; }
+    ctx = &g_channels[channel_id];
+
+    n = snprintf(buf, size,
+                 "CH%u running=%u rx_irq=%lu rx_ok=%lu rx_queue_drop=%lu "
+                 "fifo_lost_ev=%lu fifo_lost_samples=%lu fifo_residual=%lu fifo_fill_max=%lu "
+                 "err_frames=%lu rec_now=%lu tec_now=%lu rec_max=%lu tec_max=%lu "
+                 "state=%s bus_off_ev=%lu warn_ev=%lu passive_ev=%lu pea_ev=%lu ped_ev=%lu "
+                 "last_lec=%lu tx_fifo_full=%lu add_fail=%lu\r\n",
+                 (unsigned)channel_id,
+                 (unsigned)ctx->started,
+                 (unsigned long)ctx->rx_irq_count,
+                 (unsigned long)ctx->rx_ok_count,
+                 (unsigned long)ctx->rx_queue_drop_count,
+                 (unsigned long)ctx->fifo_lost_ev,
+                 (unsigned long)ctx->rx_fifo_lost_samples,
+                 (unsigned long)ctx->rx_fifo_residual_count,
+                 (unsigned long)ctx->rx_fifo_fill_max,
+                 (unsigned long)ctx->err_frames,
+                 (unsigned long)ctx->rec_now,
+                 (unsigned long)ctx->tec_now,
+                 (unsigned long)ctx->rec_max,
+                 (unsigned long)ctx->tec_max,
+                 state_name[ctx->state_cached & 0x3U],
+                 (unsigned long)ctx->bus_off_ev,
+                 (unsigned long)ctx->warn_ev,
+                 (unsigned long)ctx->passive_ev,
+                 (unsigned long)ctx->pea_ev,
+                 (unsigned long)ctx->ped_ev,
+                 (unsigned long)ctx->last_lec,
+                 (unsigned long)ctx->tx_fifo_full_count,
+                 (unsigned long)ctx->add_message_fail_count);
+
+    if ((n < 0) || ((size_t)n >= size)) { return 0; }
+    return n;
 }

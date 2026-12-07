@@ -82,7 +82,7 @@ Core/Src/ethernet_task.o: ../Core/Src/ethernet_task.c \
  ../Middlewares/Third_Party/LwIP/src/include/lwip/tcpip.h \
  ../Core/Inc/debug_uart.h ../Core/Inc/raw_tcp_server.h \
  ../Core/Inc/app_queues.h ../Core/Inc/can_types.h \
- ../Core/Inc/eth_events.h
+ ../Core/Inc/stat_server.h ../Core/Inc/eth_events.h
 ../Core/Inc/ethernet_task.h:
 ../Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS_V2/cmsis_os.h:
 ../Middlewares/Third_Party/FreeRTOS/Source/include/FreeRTOS.h:
@@ -169,4 +169,5 @@ Core/Src/ethernet_task.o: ../Core/Src/ethernet_task.c \
 ../Core/Inc/raw_tcp_server.h:
 ../Core/Inc/app_queues.h:
 ../Core/Inc/can_types.h:
+../Core/Inc/stat_server.h:
 ../Core/Inc/eth_events.h:

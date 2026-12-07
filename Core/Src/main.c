@@ -429,7 +429,7 @@ static void MX_FDCAN2_Init(void)
   hfdcan2.Init.Mode = FDCAN_MODE_NORMAL;
   hfdcan2.Init.AutoRetransmission = DISABLE;
   hfdcan2.Init.TransmitPause = DISABLE;
-  hfdcan2.Init.ProtocolException = DISABLE;
+  hfdcan2.Init.ProtocolException = ENABLE;
 
   /*
    * Такая же начальная конфигурация, как у FDCAN1 -- 1 Мбит/с при

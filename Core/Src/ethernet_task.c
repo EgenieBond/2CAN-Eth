@@ -13,12 +13,11 @@
 #include "debug_uart.h"
 #include "raw_tcp_server.h"
 #include <string.h>
-
-#include "stm32h7xx_hal.h"   // чтобы был HAL_ETH_ReadPHYRegister
+#include "stm32h7xx_hal.h"
 #include "lwip/etharp.h"
 #include "lwip/tcpip.h"
-
 #include "app_queues.h"
+#include "stat_server.h"
 
 #ifndef PHY_ADDR
 #define PHY_ADDR 0U   // LAN8742 обычно на адресе 0
@@ -129,6 +128,7 @@ static void tcp_server_init_cb(void *arg)
 {
   (void)arg;
   RawTcpServer_Init();
+  RawStatServer_Init();
 }
 
 //-------------------------------------------------------------------------------
