@@ -211,6 +211,21 @@ static int CanTask_GetBitTiming(uint32_t bitrate_bps, can_bittiming_t *bt)
 
     switch (bitrate_bps)
     {
+        /* Медленные скорости (SLCAN S0..S3). Общий тайминг: TQ=100 (1+86+13),
+         * точка выборки 87 %, делитель = 50 МГц / (100 * скорость).
+         * Все делители целые, скорость точная (погрешность 0 %). */
+        case 10000U:
+            bt->prescaler = 50; bt->sjw = 13; bt->tseg1 = 86; bt->tseg2 = 13;
+            return 0;
+        case 20000U:
+            bt->prescaler = 25; bt->sjw = 13; bt->tseg1 = 86; bt->tseg2 = 13;
+            return 0;
+        case 50000U:
+            bt->prescaler = 10; bt->sjw = 13; bt->tseg1 = 86; bt->tseg2 = 13;
+            return 0;
+        case 100000U:
+            bt->prescaler = 5; bt->sjw = 13; bt->tseg1 = 86; bt->tseg2 = 13;
+            return 0;
         case 125000U:
             bt->prescaler = 4; bt->sjw = 13; bt->tseg1 = 86; bt->tseg2 = 13;
             return 0;
@@ -221,6 +236,9 @@ static int CanTask_GetBitTiming(uint32_t bitrate_bps, can_bittiming_t *bt)
             bt->prescaler = 1; bt->sjw = 13; bt->tseg1 = 86; bt->tseg2 = 13;
             return 0;
         case 800000U:
+            /* НЕ ТОЧНО: при 50 МГц точное 800 кбит/с недостижимо (нужно 62.5 кванта).
+             * Берём 63 кванта: 50000000 / 63 = 793650 бит/с (-0.79 % от номинала),
+             * точка выборки 87.3 %. В пределах допуска CAN, но скорость не точная. */
             bt->prescaler = 1; bt->sjw = 8; bt->tseg1 = 54; bt->tseg2 = 8;
             return 0;
         case 1000000U:
