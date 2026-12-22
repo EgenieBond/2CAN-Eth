@@ -2,17 +2,14 @@
  * stat_server.c
  *      Author: Egenie
  *
- * Второй TCP-сервер для диагностики CAN-ошибок (порт STAT_PORT).
+ * Второй TCP-сервер для диагностики CAN (порт STAT_PORT), бинарный формат.
  *
- * клиент шлёт '?' (можно несколько раз). На каждый '?' сервер отвечает:
- *   CH0 running=... rx_irq=... ... \r\n     (строка на канал)
- *   CH1 running=... ... \r\n
- *   END\r\n
- *
- * Всё выполняется в tcpip-потоке: создание сокета, приём и отправка..
+ * Буфер на канал статический и пишется напрямую (CanTask_PackStats), без
+ * промежуточной строки. Всё выполняется в tcpip-потоке.
  */
 
 #include "stat_server.h"
+#include "can_task.h"   /* STAT_BIN_SIZE, CanTask_PackStats */
 #include "app_queues.h"
 #include "debug_uart.h"
 
@@ -27,22 +24,23 @@
 /* Порт второго сервера. Не должен совпадать с 2001/2002 (каналы). */
 #define STAT_PORT          2003U
 #define STAT_BACKLOG       2U
-#define STAT_LINE_MAX      384U
 
-/* Определена в can_task.c: формирует строку счётчиков канала. */
-int CanTask_FormatStats(uint8_t channel_id, char *buf, size_t size);
+/* Определены в can_task.c. */
+void CanTask_PackStats(uint8_t channel_id, uint8_t *buf);
 
 static struct tcp_pcb *g_stat_listen = NULL;
 
-/* Отправляет клиенту строки всех каналов и маркер конца. Только tcpip-поток. */
+/* Буферы ответа по каналам. Используются только в tcpip-потоке. */
+static uint8_t g_stat_buf[NUM_CHANNELS][STAT_BIN_SIZE] __attribute__((aligned(4)));
+
+/* Отправляет клиенту блоки всех каналов. Только tcpip-поток. */
 static void stat_send_all(struct tcp_pcb *pcb)
 {
-    char line[STAT_LINE_MAX];
     uint8_t ch;
 
-    /* Ответ целиком или ничего: сначала проверяем место в буфере отправки,
-     * чтобы клиент не получил обрезанный ответ без строки END. */
-    if (tcp_sndbuf(pcb) < (u16_t)(NUM_CHANNELS * STAT_LINE_MAX + 5U))
+    /* Ответ целиком или ничего: проверяем место в буфере отправки заранее,
+     * чтобы клиент не получил обрезанный ответ (он ждёт ровно NUM_CHANNELS блоков). */
+    if (tcp_sndbuf(pcb) < (u16_t)(NUM_CHANNELS * STAT_BIN_SIZE))
     {
         LOG_DBG("[STAT] буфер отправки полон, ответ пропущен\r\n");
         return;
@@ -50,21 +48,15 @@ static void stat_send_all(struct tcp_pcb *pcb)
 
     for (ch = 0; ch < NUM_CHANNELS; ch++)
     {
-        int n = CanTask_FormatStats(ch, line, sizeof(line));
-        if (n <= 0)
+        CanTask_PackStats(ch, g_stat_buf[ch]);
+
+        if (tcp_write(pcb, g_stat_buf[ch], (u16_t)STAT_BIN_SIZE, TCP_WRITE_FLAG_COPY) != ERR_OK)
         {
-            LOG_ERR("[STAT] ch%u: строка счётчиков не поместилась в буфер\r\n", (unsigned)ch);
-            continue;
-        }
-        if (tcp_write(pcb, line, (u16_t)n, TCP_WRITE_FLAG_COPY) != ERR_OK)
-        {
-            /* Обычно ERR_MEM: буфер отправки клиента полон. Клиент спросит ещё раз. */
             LOG_DBG("[STAT] ch%u: tcp_write не прошёл (ERR_MEM?)\r\n", (unsigned)ch);
             return;
         }
     }
 
-    (void)tcp_write(pcb, "END\r\n", 5U, TCP_WRITE_FLAG_COPY);
     (void)tcp_output(pcb);
 }
 

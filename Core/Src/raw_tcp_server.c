@@ -38,26 +38,21 @@
 #include "client_handler.h"
 #include "core_task.h"
 #include "app_queues.h"   /* MAX_CLIENTS, NUM_CHANNELS */
-
 #include "lwip/tcp.h"
 #include "lwip/inet.h"
 #include "lwip/tcpip.h"
 #include "lwip/pbuf.h"
 #include "lwip/stats.h"
 #include "lwip/memp.h"
-
 #include "main.h"     /* регистры ETH (CMSIS) -- для аппаратных счётчиков потерь приёма */
-
 #include "cmsis_os.h"
 #include "debug_uart.h"
 #include "event_log.h"
-
 #include <string.h>
 #include <stdint.h>
 
 /* Порт для каждого канала: индекс = channel_id */
-// static const uint16_t TCP_SERVER_PORT[NUM_CHANNELS] = { 2001U, 2002U };
-static const uint16_t TCP_SERVER_PORT[NUM_CHANNELS] = { 2002U, 2001U };    //для canable поменяли
+static const uint16_t TCP_SERVER_PORT[NUM_CHANNELS] = { 2001U, 2002U };
 
 /* TX-кольцо: буфер ответов в ПК (CAN -> ETH). Это направление нельзя
  * притормозить: узлы на шине не ждут. Если отправка в ПК встала (потерялся

@@ -2,34 +2,8 @@
  * can_task.c
  *      Author: Egenie
  *
- *  Обновлено: поддержка ДВУХ независимых физических CAN-каналов
- *  (FDCAN1/FDCAN2). Вместо единственного набора глобальных переменных
- *  -- массив контекстов g_channels[NUM_CHANNELS], по одному на канал.
- *  Задача CanTask() теперь параметризована channel_id (передаётся как
- *  аргумент потока) -- на каждый канал запускается своя копия задачи,
- *  каждая блокируется на СВОЕЙ паре очередей (core_to_can_queues[N]/
- *  can_to_core_queues[N]).
- *
- *  HAL_FDCAN_RxFifo0Callback() остаётся ОДНОЙ функцией на оба канала --
- *  HAL сам передаёт нужный хендл (&hfdcan1 или &hfdcan2), по нему
- *  определяем channel_id и кладём кадр в очередь нужного канала.
- *
- *  ===== АРХИТЕКТУРНОЕ РЕШЕНИЕ: CAN -- МАСТЕР, КРЕДИТ -- ОТ CanTask =====
- *
- *  Кредит (ClientHandler_AddRecvCredit) начисляется ТОЛЬКО после
- *  успешной постановки кадра в TX FIFO CAN (HAL_FDCAN_AddMessageToTxFifoQ
- *  вернул HAL_OK). Пока CAN не "проплюётся", кредит НЕ начисляется,
- *  TCP-окно закрыто, ПК ждёт.
- *
- *  Ключевое: CanTask НЕ забирает кадр из core_to_can_queue, пока TX FIFO
- *  полон. Это заставляет очередь заполняться, CoreTask видит
- *  CORE_CMD_RETRY, eth_to_core_queue заполняется, ClientHandler не может
- *  положить, кредит не начисляется, окно закрыто, ПК ждёт. Так затор
- *  доходит до TCP-окна и тормозит ПК естественным образом.
- *
- *  Таймаут ожидания FIFO -- 100 мс -- защита от вечного зависания при
- *  bus-off. При нормальной работе CAN FIFO освобождается за ~200 мкс
- *  (1 кадр при 1 Мбит/с), так что 100 мс -- это уже авария.
+ *  Версия со счётчиками
+ *  ОДНА таблица прерываний FDCAN, все на LINE0
  */
 
 #include "can_task.h"
@@ -40,7 +14,6 @@
 #include "can_types.h"
 #include "main.h"
 #include "client_handler.h"   /* ClientHandler_AddRecvCredit -- кредит от CanTask */
-#include "raw_tcp_server.h"   /* RawTcpServer_NotifyChannelDrained() */
 
 #include <stdio.h>
 #include <string.h>
@@ -57,87 +30,102 @@ typedef struct
     uint32_t tseg2;
 } can_bittiming_t;
 
+/* ------------------------------------------------------------------------ */
+/* Статистика канала. Выводится в сетевой ответ на "?" (CanTask_FormatStats).
+ * Каждое поле описано в counters_description.md (что считает, когда
+ * вызывается, пример ошибки). Здесь -- краткие пометки:
+ *   ISR приёма   : rx_irq, rx_fifo_residual, rx_ok, rx_queue_drop,
+ *                  rx_fifo0_lost, rx_fifo1_lost (всегда 0: FIFO1 не используется)
+ *   ISR ошибок   : pea, ped, err_stuff..err_crc, elo, wdi, ara, last_lec,
+ *                  bus_off_count, err_passive_count, warn_count
+ *   Задача CAN   : tx_ok, tx_drop, tx_full, tec, rec, tec_max, rec_max,
+ *                  err_frames, fifo_fill_max, bus_off, error_passive,
+ *                  warning_status
+ * ------------------------------------------------------------------------ */
+typedef struct
+{
+    /* --- состояние узла (задача CanTask) --- */
+    volatile uint32_t tec;              /* TEC: счётчик ошибок передачи, текущий */
+    volatile uint32_t rec;              /* REC: счётчик ошибок приёма, текущий */
+    volatile uint32_t tec_max;          /* максимум TEC за время работы канала */
+    volatile uint32_t rec_max;          /* максимум REC за время работы канала */
+    volatile uint32_t err_frames;       /* сумма CEL: все ошибочные кадры на шине */
+    volatile uint32_t fifo_fill_max;    /* максимум заполнения RX FIFO0 (поле F0FL, 0..размер FIFO0 из Init) */
+    volatile uint32_t bus_off;          /* PSR.BO сейчас (0/1) */
+    volatile uint32_t error_passive;    /* PSR.EP сейчас (0/1) */
+    volatile uint32_t warning_status;   /* PSR.EW сейчас (0/1) */
+
+    /* --- приём (ISR HAL_FDCAN_RxFifo0Callback) --- */
+    volatile uint32_t rx_irq;           /* сколько раз пришло прерывание "новый кадр" */
+    volatile uint32_t rx_fifo_residual; /* сколько раз в момент прерывания в FIFO было >1 кадра */
+    volatile uint32_t rx_ok;            /* кадр снят из RX FIFO0 и положен в очередь ОС */
+    volatile uint32_t rx_queue_drop;    /* кадр снят, но очередь ОС полна -- потерян */
+    volatile uint32_t rx_fifo0_lost;    /* IR.RF0L: аппаратно потерян кадр (FIFO0 был полон) */
+    volatile uint32_t rx_fifo1_lost;    /* IR.RF1L: FIFO1 не используется -> всегда 0 */
+
+    /* --- передача --- */
+    volatile uint32_t tx_ok;            /* кадр положен в TX FIFO (HAL_OK), ещё НЕ обязательно в линии */
+    volatile uint32_t tx_drop;          /* HAL_FDCAN_AddMessageToTxFifoQ вернул ошибку -- кадр потерян */
+    volatile uint32_t tx_full;          /* сколько раз задача увидела TX FIFO полным */
+    volatile uint32_t tx_event_lost;    /* IR.TEFL: потеряно событие TX Event FIFO (сейчас TX events выключены -> 0) */
+
+    /* --- ошибки протокола (ISR HAL_FDCAN_ErrorCallback) --- */
+    volatile uint32_t last_lec;         /* последний код ошибки PSR.LEC (0..7, 7 = нет изменений) */
+    volatile uint32_t pea;              /* IR.PEA: ошибка протокола в арбитраже (в Classic CAN -- любая ошибка кадра) */
+    volatile uint32_t ped;              /* IR.PED: ошибка протокола в фазе данных (CAN FD, у нас 0) */
+    volatile uint32_t err_stuff;        /* LEC=1: ошибка бит-стаффинга */
+    volatile uint32_t err_form;         /* LEC=2: ошибка формы кадра */
+    volatile uint32_t err_ack;          /* LEC=3: нет подтверждения ACK */
+    volatile uint32_t err_bit1;         /* LEC=4: передали рецессивный, на шине доминантный */
+    volatile uint32_t err_bit0;         /* LEC=5: передали доминантный, на шине рецессивный */
+    volatile uint32_t err_crc;          /* LEC=6: ошибка CRC */
+    volatile uint32_t elo;              /* IR.ELO: счётчик CEL переполнился (255) */
+    volatile uint32_t wdi;              /* IR.WDI: сторожевой таймер RAM сообщений (в норме 0) */
+    volatile uint32_t ara;              /* IR.ARA: обращение к зарезервированному адресу RAM (в норме 0) */
+
+    /* --- смена состояния (ISR HAL_FDCAN_ErrorStatusCallback) --- */
+    volatile uint32_t warn_count;       /* IR.EW: вошли в WARNING (TEC или REC >= 96) */
+    volatile uint32_t err_passive_count;/* IR.EP: вошли в ERROR PASSIVE */
+    volatile uint32_t bus_off_count;    /* IR.BO: вошли в BUS-OFF */
+} FDCAN_DiagStats_t;
+
+volatile FDCAN_DiagStats_t can_stats[NUM_CHANNELS] = {
+    { 0 },
+    { 0 },
+};
+
+/* Прерывания FDCAN, которые включаем. Все на одной линии LINE0. */
+#define CAN_IT_ALL_ENABLED  (FDCAN_IT_RX_FIFO0_NEW_MESSAGE   | \
+                             FDCAN_IT_RX_FIFO0_MESSAGE_LOST  | \
+                             FDCAN_IT_TX_EVT_FIFO_ELT_LOST   | \
+                             FDCAN_IT_ERROR_PASSIVE          | \
+                             FDCAN_IT_ERROR_WARNING          | \
+                             FDCAN_IT_BUS_OFF                | \
+                             FDCAN_IT_ARB_PROTOCOL_ERROR     | \
+                             FDCAN_IT_DATA_PROTOCOL_ERROR    | \
+                             FDCAN_IT_ERROR_LOGGING_OVERFLOW | \
+                             FDCAN_IT_RAM_WATCHDOG           | \
+                             FDCAN_IT_RESERVED_ADDRESS_ACCESS)
+
+/* Период опроса регистров состояния (PSR, RXF0S), мс. ECR читаем каждую итерацию. */
+#define HWSTAT_SAMPLE_PERIOD_MS   100U
+
 typedef struct
 {
     FDCAN_HandleTypeDef *hfdcan;
     osThreadId_t          task_handle;
     uint8_t               started;
-
-    volatile uint32_t rx_irq_count;
-    volatile uint32_t rx_ok_count;
-    volatile uint32_t rx_queue_drop_count;
-
-    volatile uint32_t tx_fifo_full_count;
-    volatile uint32_t tx_fifo_stuck_drop_count;
-    volatile uint32_t add_message_fail_count;
-
-    /* Счётчик начисленного кредита (для диагностики). */
-    volatile uint32_t tx_credit_granted_bytes;
-    volatile uint32_t tx_credit_granted_frames;
-
-    /* ---- Аппаратная диагностика FDCAN (добавлено для теста нагрузки) ----
-     * rx_fifo_residual_count: сколько раз после ОДНОГО чтения в ISR в RX FIFO0
-     *   ещё остались кадры (признак того, что ISR не успевает вычитывать).
-     * rx_fifo_fill_max: максимальное заполнение RX FIFO0 (из 8), по опросу.
-     * rx_fifo_lost_samples: сколько опросов видели флаг "RX FIFO0 message lost"
-     *   (аппаратная потеря кадра: FIFO был полон, кадр не записан).
-     * hw_samples: сколько опросов сделано (1 опрос = HWSTAT_SAMPLE_PERIOD_MS).
-     * rec_max / tec_max: максимум счётчиков ошибок приёма/передачи (ECR).
-     * bus_off_samples / err_warn_samples / err_passive_samples: сколько опросов
-     *   видели состояние шины (PSR). Это ЧИСЛО ОПРОСОВ, не число событий.
-     * last_lec: последний код ошибки протокола (PSR.LEC). */
-    volatile uint32_t rx_fifo_residual_count;
-    volatile uint32_t rx_fifo_fill_max;
-    volatile uint32_t rx_fifo_lost_samples;
-    volatile uint32_t hw_samples;
-    volatile uint32_t rec_max;
-    volatile uint32_t tec_max;
-    volatile uint32_t bus_off_samples;
-    volatile uint32_t err_warn_samples;
-    volatile uint32_t err_passive_samples;
-    volatile uint32_t last_lec;
-
-    /* Периодический отчёт (раз в CAN_REPORT_PERIOD_MS, пока канал открыт). */
-    uint32_t report_start_ms;
-    uint32_t report_last_ms;
-    uint32_t rep_irq;
-    uint32_t rep_ok;
-    uint32_t rep_drop;
-
-    /* ---- Счётчики ОШИБОК CAN (добавлено) ----
-     * err_frames: все ошибочные кадры, которые узел обнаружил на шине
-     *   (аппаратный счётчик CEL в ECR, суммируется в быстром цикле).
-     *   Включает ошибки CRC, битов, стаффинга, формы и ACK.
-     * rec_now / tec_now: текущие счётчики ошибок приёма и передачи.
-     * bus_off_ev / warn_ev / passive_ev: сколько раз пришло прерывание
-     *   "bus-off" / "предупреждение" / "пассивный режим" (это СОБЫТИЯ, не опросы).
-     * pea_ev / ped_ev: ошибки протокола в арбитраже / в поле данных.
-     * fifo_lost_ev: сколько раз RX FIFO0 переполнялся и кадр был потерян
-     *   (прерывание RF0L). Это точнее, чем опрос fifo_lost_samples.
-     * state_cached: состояние узла по последнему опросу PSR
-     *   (0 ACTIVE, 1 WARNING, 2 PASSIVE, 3 BUS_OFF). */
-    volatile uint32_t err_frames;
-    volatile uint32_t rec_now;
-    volatile uint32_t tec_now;
-    volatile uint32_t bus_off_ev;
-    volatile uint32_t warn_ev;
-    volatile uint32_t passive_ev;
-    volatile uint32_t pea_ev;
-    volatile uint32_t ped_ev;
-    volatile uint32_t fifo_lost_ev;
-    volatile uint32_t state_cached;
+    volatile uint32_t     tx_credit_granted_bytes;
+    volatile uint32_t     tx_credit_granted_frames;
 } can_channel_ctx_t;
-
-/* Период опроса аппаратных регистров FDCAN, мс. */
-#define HWSTAT_SAMPLE_PERIOD_MS   100U
-/* Период отчёта в UART: сколько кадров пришло с шины за последние 10 с. */
-#define CAN_REPORT_PERIOD_MS      10000U
 
 static can_channel_ctx_t g_channels[NUM_CHANNELS] =
 {
-    { NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { NULL, NULL, 0, 0, 0 },
+    { NULL, NULL, 0, 0, 0 },
 };
+
+#define CLK_FDCAN	50000000U
 
 static int CanTask_BuildTxHeader(const can_frame_t *frame, FDCAN_TxHeaderTypeDef *hdr);
 static int CanTask_GetBitTiming(uint32_t bitrate_bps, can_bittiming_t *bt);
@@ -159,6 +147,22 @@ static int8_t ChannelIdFromHandle(const FDCAN_HandleTypeDef *hfdcan)
         if (g_channels[i].hfdcan == hfdcan) { return (int8_t)i; }
     }
     return -1;
+}
+
+/* Сброс всех счётчиков канала. Вызывается при открытии канала. */
+void CanTask_ResetStats(uint8_t channel_id)
+{
+    if (channel_id >= NUM_CHANNELS) { return; }
+
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
+    memset((void *)&can_stats[channel_id], 0, sizeof(can_stats[channel_id]));
+    can_stats[channel_id].last_lec = 7U;   /* 7 = NO_CHANGE (нет ошибки) */
+
+    if (primask == 0U) {
+        __enable_irq();
+    }
 }
 
 static int CanTask_BuildTxHeader(const can_frame_t *frame, FDCAN_TxHeaderTypeDef *hdr)
@@ -198,55 +202,79 @@ static int CanTask_BuildTxHeader(const can_frame_t *frame, FDCAN_TxHeaderTypeDef
     hdr->ErrorStateIndicator = FDCAN_ESI_PASSIVE;
     hdr->BitRateSwitch = FDCAN_BRS_OFF;
     hdr->FDFormat = FDCAN_CLASSIC_CAN;
-    hdr->TxEventFifoControl = FDCAN_STORE_TX_EVENTS;
+    hdr->TxEventFifoControl = FDCAN_NO_TX_EVENTS;
     hdr->MessageMarker = 0xDD;
 
     return 0;
 }
 
-static int CanTask_GetBitTiming(uint32_t bitrate_bps, can_bittiming_t *bt)
+/**
+ * @brief Расчёт таймингов FDCAN по битрейту (перебор TQ 25..10, SP 87.5 %)
+ * @return 0 если подобрано, -1 если нет
+ */
+int CanTask_GetBitTiming(uint32_t bitrate_bps, can_bittiming_t *bt)
 {
-    if (bt == NULL) { return -1; }
-    memset(bt, 0, sizeof(*bt));
+    uint32_t fdcan_clk_hz = CLK_FDCAN;
+    uint32_t target_bitrate = bitrate_bps;
 
-    switch (bitrate_bps)
+    uint32_t best_prescaler = 0;
+    uint32_t best_seg1 = 0;
+    uint32_t best_seg2 = 0;
+    uint32_t best_br_err = UINT32_MAX;
+    uint32_t best_sp_err = UINT32_MAX;
+
+    for (uint32_t tq = 25; tq >= 10; tq--)
     {
-        /* Медленные скорости (SLCAN S0..S3). Общий тайминг: TQ=100 (1+86+13),
-         * точка выборки 87 %, делитель = 50 МГц / (100 * скорость).
-         * Все делители целые, скорость точная (погрешность 0 %). */
-        case 10000U:
-            bt->prescaler = 50; bt->sjw = 13; bt->tseg1 = 86; bt->tseg2 = 13;
-            return 0;
-        case 20000U:
-            bt->prescaler = 25; bt->sjw = 13; bt->tseg1 = 86; bt->tseg2 = 13;
-            return 0;
-        case 50000U:
-            bt->prescaler = 10; bt->sjw = 13; bt->tseg1 = 86; bt->tseg2 = 13;
-            return 0;
-        case 100000U:
-            bt->prescaler = 5; bt->sjw = 13; bt->tseg1 = 86; bt->tseg2 = 13;
-            return 0;
-        case 125000U:
-            bt->prescaler = 4; bt->sjw = 13; bt->tseg1 = 86; bt->tseg2 = 13;
-            return 0;
-        case 250000U:
-            bt->prescaler = 2; bt->sjw = 13; bt->tseg1 = 86; bt->tseg2 = 13;
-            return 0;
-        case 500000U:
-            bt->prescaler = 1; bt->sjw = 13; bt->tseg1 = 86; bt->tseg2 = 13;
-            return 0;
-        case 800000U:
-            /* НЕ ТОЧНО: при 50 МГц точное 800 кбит/с недостижимо (нужно 62.5 кванта).
-             * Берём 63 кванта: 50000000 / 63 = 793650 бит/с (-0.79 % от номинала),
-             * точка выборки 87.3 %. В пределах допуска CAN, но скорость не точная. */
-            bt->prescaler = 1; bt->sjw = 8; bt->tseg1 = 54; bt->tseg2 = 8;
-            return 0;
-        case 1000000U:
-            bt->prescaler = 1; bt->sjw = 1; bt->tseg1 = 48; bt->tseg2 = 1;
-            return 0;
-        default:
-            return -1;
+        uint32_t prescaler = (fdcan_clk_hz + (target_bitrate * tq) / 2) / (target_bitrate * tq);
+
+        if (prescaler < 1 || prescaler > 512) {
+            continue;
+        }
+
+        uint32_t actual_bitrate = fdcan_clk_hz / (prescaler * tq);
+        uint32_t br_err = (actual_bitrate > target_bitrate)
+                          ? (actual_bitrate - target_bitrate)
+                          : (target_bitrate - actual_bitrate);
+
+        if (br_err * 100 > target_bitrate) {
+            continue;
+        }
+
+        uint32_t seg1 = ((tq * 875 + 500) / 1000) - 1;
+        uint32_t seg2 = tq - 1 - seg1;
+
+        if (seg1 < 1 || seg1 > 256 || seg2 < 1 || seg2 > 128) {
+            continue;
+        }
+
+        uint32_t actual_sp = ((1 + seg1) * 1000) / tq;
+        uint32_t sp_err = (actual_sp > 875) ? (actual_sp - 875) : (875 - actual_sp);
+
+        if (br_err < best_br_err || (br_err == best_br_err && sp_err < best_sp_err))
+        {
+            best_br_err = br_err;
+            best_sp_err = sp_err;
+            best_prescaler = prescaler;
+            best_seg1 = seg1;
+            best_seg2 = seg2;
+
+            if (best_br_err == 0 && best_sp_err == 0) {
+                break;
+            }
+        }
     }
+
+    if (best_prescaler == 0) {
+        return -1;
+    }
+
+    bt->prescaler = best_prescaler;
+    bt->sjw = best_seg2;
+    bt->tseg1 = best_seg1;
+    bt->tseg2 = best_seg2;
+    LOG_ERR("[CAN] bitrate_bps=%d, bt->prescaler=%d, bt->sjw=%d, bt->tseg1=%d, bt->tseg2=%d\r\n",
+    		bitrate_bps, bt->prescaler, bt->sjw, bt->tseg1, bt->tseg2);
+    return 0;
 }
 
 int CanTask_Open(uint8_t channel_id, core_can_mode_t mode, uint32_t bitrate_bps)
@@ -272,6 +300,9 @@ int CanTask_Open(uint8_t channel_id, core_can_mode_t mode, uint32_t bitrate_bps)
         g_channels[channel_id].started = 0;
         LOG_INFO("[CAN] ch%u controller stopped before reopen\r\n", (unsigned)channel_id);
     }
+
+    /* Счётчики обнуляем ДО включения прерываний, чтобы не потерять события. */
+    CanTask_ResetStats(channel_id);
 
     if (CanTask_GetBitTiming(bitrate_bps, &bt) != 0)
     {
@@ -303,8 +334,8 @@ int CanTask_Open(uint8_t channel_id, core_can_mode_t mode, uint32_t bitrate_bps)
     switch (mode)
     {
         case CORE_CAN_MODE_NORMAL:         hfdcan->Init.Mode = FDCAN_MODE_NORMAL; break;
-        case CORE_CAN_MODE_LISTEN_ONLY:     hfdcan->Init.Mode = FDCAN_MODE_BUS_MONITORING; break;
-        case CORE_CAN_MODE_SELF_RECEPTION:  hfdcan->Init.Mode = FDCAN_MODE_EXTERNAL_LOOPBACK; break;
+        case CORE_CAN_MODE_LISTEN_ONLY:    hfdcan->Init.Mode = FDCAN_MODE_BUS_MONITORING; break;
+        case CORE_CAN_MODE_SELF_RECEPTION: hfdcan->Init.Mode = FDCAN_MODE_EXTERNAL_LOOPBACK; break;
 
         default:
             LOG_ERR("[CAN] ch%u ERROR: invalid mode in CanTask_Open\r\n", (unsigned)channel_id);
@@ -357,15 +388,16 @@ int CanTask_Open(uint8_t channel_id, core_can_mode_t mode, uint32_t bitrate_bps)
         return -1;
     }
 
-    if (HAL_FDCAN_ConfigInterruptLines(hfdcan,
-                                       FDCAN_IT_RX_FIFO0_NEW_MESSAGE,
+    /* ЕДИНСТВЕННАЯ настройка прерываний: все на LINE0 (у неё есть NVIC). */
+    if (HAL_FDCAN_ConfigInterruptLines(hfdcan, CAN_IT_ALL_ENABLED,
                                        FDCAN_INTERRUPT_LINE0) != HAL_OK)
     {
         LOG_ERR("[CAN] ch%u ERROR: ConfigInterruptLines failed\r\n", (unsigned)channel_id);
         return -1;
     }
 
-    if (HAL_FDCAN_ActivateNotification(hfdcan, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0) != HAL_OK)
+    /* Последний аргумент -- маска буферов для TC. TC не включён, поэтому 0. */
+    if (HAL_FDCAN_ActivateNotification(hfdcan, CAN_IT_ALL_ENABLED, 0U) != HAL_OK)
     {
         LOG_ERR("[CAN] ch%u ERROR: ActivateNotification failed\r\n", (unsigned)channel_id);
         return -1;
@@ -377,63 +409,11 @@ int CanTask_Open(uint8_t channel_id, core_can_mode_t mode, uint32_t bitrate_bps)
         return -1;
     }
 
-    g_channels[channel_id].started = 1;
-    g_channels[channel_id].rx_irq_count = 0;
-    g_channels[channel_id].rx_ok_count = 0;
-    g_channels[channel_id].rx_queue_drop_count = 0;
-    g_channels[channel_id].tx_fifo_full_count = 0;
-    g_channels[channel_id].tx_fifo_stuck_drop_count = 0;
-    g_channels[channel_id].add_message_fail_count = 0;
     g_channels[channel_id].tx_credit_granted_bytes = 0;
     g_channels[channel_id].tx_credit_granted_frames = 0;
+    g_channels[channel_id].started = 1;
 
-    g_channels[channel_id].rx_fifo_residual_count = 0;
-    g_channels[channel_id].rx_fifo_fill_max = 0;
-    g_channels[channel_id].rx_fifo_lost_samples = 0;
-    g_channels[channel_id].hw_samples = 0;
-    g_channels[channel_id].rec_max = 0;
-    g_channels[channel_id].tec_max = 0;
-    g_channels[channel_id].bus_off_samples = 0;
-    g_channels[channel_id].err_warn_samples = 0;
-    g_channels[channel_id].err_passive_samples = 0;
-    g_channels[channel_id].last_lec = 0;
-
-    g_channels[channel_id].err_frames = 0;
-    g_channels[channel_id].rec_now = 0;
-    g_channels[channel_id].tec_now = 0;
-    g_channels[channel_id].bus_off_ev = 0;
-    g_channels[channel_id].warn_ev = 0;
-    g_channels[channel_id].passive_ev = 0;
-    g_channels[channel_id].pea_ev = 0;
-    g_channels[channel_id].ped_ev = 0;
-    g_channels[channel_id].fifo_lost_ev = 0;
-    g_channels[channel_id].state_cached = 0;
-
-    g_channels[channel_id].report_start_ms = osKernelGetTickCount();
-    g_channels[channel_id].report_last_ms = g_channels[channel_id].report_start_ms;
-    g_channels[channel_id].rep_irq = 0;
-    g_channels[channel_id].rep_ok = 0;
-    g_channels[channel_id].rep_drop = 0;
-
-    /* Прерывания об ошибках шины (счётчики событий). Не влияют на приём. */
-    {
-        const uint32_t err_its = FDCAN_IT_BUS_OFF |
-                                 FDCAN_IT_ERROR_WARNING |
-                                 FDCAN_IT_ERROR_PASSIVE |
-                                 FDCAN_IT_ARB_PROTOCOL_ERROR |
-                                 FDCAN_IT_DATA_PROTOCOL_ERROR |
-                                 FDCAN_IT_RX_FIFO0_MESSAGE_LOST;
-        if (HAL_FDCAN_ConfigInterruptLines(hfdcan, err_its, FDCAN_INTERRUPT_LINE0) != HAL_OK)
-        {
-            LOG_ERR("[CAN] ch%u WARNING: ConfigInterruptLines (errors) failed\r\n", (unsigned)channel_id);
-        }
-        if (HAL_FDCAN_ActivateNotification(hfdcan, err_its, 0) != HAL_OK)
-        {
-            LOG_ERR("[CAN] ch%u WARNING: ActivateNotification (errors) failed\r\n", (unsigned)channel_id);
-        }
-    }
-
-    LOG_INFO("[CAN] ch%u RX notification active\r\n", (unsigned)channel_id);
+    LOG_INFO("[CAN] ch%u RX/TX/error interrupts active (LINE0)\r\n", (unsigned)channel_id);
     LOG_INFO("[CAN] ch%u channel opened, mode=%lu bitrate=%lu bit/s\r\n",
                     (unsigned)channel_id,
                     (unsigned long)hfdcan->Init.Mode,
@@ -463,142 +443,46 @@ int CanTask_Close(uint8_t channel_id)
     g_channels[channel_id].started = 0;
     LOG_INFO("[CAN] ch%u channel stopped\r\n", (unsigned)channel_id);
 
-    LOG_INFO("[CAN] ch%u RX stats: irq=%lu ok=%lu queue_drop=%lu\r\n",
-                    (unsigned)channel_id,
-                    (unsigned long)g_channels[channel_id].rx_irq_count,
-                    (unsigned long)g_channels[channel_id].rx_ok_count,
-                    (unsigned long)g_channels[channel_id].rx_queue_drop_count);
-
-    LOG_INFO("[CAN] ch%u TX stats: fifo_full_waits=%lu stuck_drop=%lu add_message_fail=%lu "
-                    "credit_bytes=%lu credit_frames=%lu\r\n",
-                    (unsigned)channel_id,
-                    (unsigned long)g_channels[channel_id].tx_fifo_full_count,
-                    (unsigned long)g_channels[channel_id].tx_fifo_stuck_drop_count,
-                    (unsigned long)g_channels[channel_id].add_message_fail_count,
-                    (unsigned long)g_channels[channel_id].tx_credit_granted_bytes,
-                    (unsigned long)g_channels[channel_id].tx_credit_granted_frames);
-
-    LOG_INFO("[CAN] ch%u HW stats: samples=%lu (1 sample=%u ms) fifo_fill_max=%lu/8 "
-                    "fifo_residual=%lu fifo_lost_samples=%lu rec_max=%lu tec_max=%lu "
-                    "bus_off_samples=%lu err_warn_samples=%lu err_passive_samples=%lu "
-                    "last_lec=%lu\r\n",
-                    (unsigned)channel_id,
-                    (unsigned long)g_channels[channel_id].hw_samples,
-                    (unsigned)HWSTAT_SAMPLE_PERIOD_MS,
-                    (unsigned long)g_channels[channel_id].rx_fifo_fill_max,
-                    (unsigned long)g_channels[channel_id].rx_fifo_residual_count,
-                    (unsigned long)g_channels[channel_id].rx_fifo_lost_samples,
-                    (unsigned long)g_channels[channel_id].rec_max,
-                    (unsigned long)g_channels[channel_id].tec_max,
-                    (unsigned long)g_channels[channel_id].bus_off_samples,
-                    (unsigned long)g_channels[channel_id].err_warn_samples,
-                    (unsigned long)g_channels[channel_id].err_passive_samples,
-                    (unsigned long)g_channels[channel_id].last_lec);
-
     return 0;
 }
 
-/* Опрос аппаратных регистров FDCAN раз в HWSTAT_SAMPLE_PERIOD_MS.
- * Только читаем регистры (и сбрасываем флаг потери кадра). Поведение
- * приёма и передачи не меняет. */
-static void CanTask_SampleHw(uint8_t channel_id, FDCAN_HandleTypeDef *hfdcan)
+/* ---------------------------------------------------------------------- */
+/* Опрос регистров из ЗАДАЧИ CanTask.                                      */
+/* ---------------------------------------------------------------------- */
+
+/* ECR: каждую итерацию. CEL (бит 23..16) сбрасывается ЧТЕНИЕМ ECR,
+ * поэтому каждое чтение обязательно суммируем в err_frames. */
+static void CanTask_SampleEcr(uint8_t channel_id, FDCAN_HandleTypeDef *hfdcan)
 {
-    static uint32_t last_sample_ms[NUM_CHANNELS];
-    can_channel_ctx_t *ctx = &g_channels[channel_id];
-    uint32_t now = osKernelGetTickCount();
-    uint32_t psr;
-    uint32_t rxf0s;
-    uint32_t fill;
-    uint32_t state;
-
-    if ((now - last_sample_ms[channel_id]) < HWSTAT_SAMPLE_PERIOD_MS) { return; }
-    last_sample_ms[channel_id] = now;
-
-    /* ВНИМАНИЕ: ECR здесь НЕ читаем -- чтение ECR обнуляет счётчик CEL,
-     * его читает CanTask_SampleErrCounter() в быстром цикле. */
-    psr = hfdcan->Instance->PSR;
-    rxf0s = hfdcan->Instance->RXF0S;
-
-    ctx->hw_samples++;
-
-    /* RXF0S: F0FL (бит 6..0) -- сколько кадров сейчас лежит в RX FIFO0. */
-    fill = rxf0s & 0x7FU;
-    if (fill > ctx->rx_fifo_fill_max) { ctx->rx_fifo_fill_max = fill; }
-
-    /* RXF0S бит 25 = RF0L: кадр потерян, FIFO был полон. Сбрасывается
-     * записью 1 в IR бит 3 (RF0L). */
-    if ((rxf0s & (1UL << 25)) != 0U)
-    {
-        ctx->rx_fifo_lost_samples++;
-        hfdcan->Instance->IR = (1UL << 3);
-    }
-
-    /* PSR: BO (бит 7) bus-off, EW (бит 6) error warning, EP (бит 5)
-     * error passive, LEC (бит 2..0) last error code. */
-    if ((psr & (1UL << 7)) != 0U) { ctx->bus_off_samples++; }
-    if ((psr & (1UL << 6)) != 0U) { ctx->err_warn_samples++; }
-    if ((psr & (1UL << 5)) != 0U) { ctx->err_passive_samples++; }
-    ctx->last_lec = psr & 0x7U;
-
-    if ((psr & (1UL << 7)) != 0U)      { state = 3U; }
-    else if ((psr & (1UL << 5)) != 0U) { state = 2U; }
-    else if ((psr & (1UL << 6)) != 0U) { state = 1U; }
-    else                               { state = 0U; }
-    ctx->state_cached = state;
-}
-
-/* Быстрый опрос ошибок CAN: вызывается на КАЖДОЙ итерации CanTask.
- * CEL (ECR, биты 15..8) считает ошибочные кадры и СБРАСЫВАЕТСЯ при чтении ECR.
- * Читаем часто, чтобы счётчик (8 бит) не переполнился между опросами. */
-static void CanTask_SampleErrCounter(uint8_t channel_id, FDCAN_HandleTypeDef *hfdcan)
-{
-    can_channel_ctx_t *ctx = &g_channels[channel_id];
+    volatile FDCAN_DiagStats_t *st = &can_stats[channel_id];
     uint32_t ecr = hfdcan->Instance->ECR;
-    uint32_t cel = (ecr >> 8) & 0xFFU;
-    uint32_t rec = ecr & 0x7FU;
-    uint32_t tec = (ecr >> 16) & 0xFFU;
 
-    ctx->err_frames += cel;
-    ctx->rec_now = rec;
-    ctx->tec_now = tec;
-    if (rec > ctx->rec_max) { ctx->rec_max = rec; }
-    if (tec > ctx->tec_max) { ctx->tec_max = tec; }
+    uint32_t tec = (ecr & FDCAN_ECR_TEC_Msk) >> FDCAN_ECR_TEC_Pos;
+    uint32_t rec = (ecr & FDCAN_ECR_REC_Msk) >> FDCAN_ECR_REC_Pos;
+    uint32_t cel = (ecr & FDCAN_ECR_CEL_Msk) >> FDCAN_ECR_CEL_Pos;
+
+    st->err_frames += cel;
+    st->tec = tec;
+    st->rec = rec;
+    if (tec > st->tec_max) { st->tec_max = tec; }
+    if (rec > st->rec_max) { st->rec_max = rec; }
 }
 
-/* Отчёт в UART раз в CAN_REPORT_PERIOD_MS: сколько кадров пришло с шины
- * (irq = прерывание от FIFO0 = кадр записан аппаратурой), сколько ISR
- * вычитала и положила в очередь, сколько потеряно в очереди. Печатаются
- * ПРИРОСТ за последние 10 с и итог с момента открытия канала. */
-static void CanTask_ReportPeriodic(uint8_t channel_id)
+/* Медленный опрос, раз в HWSTAT_SAMPLE_PERIOD_MS.
+ * ВНИМАНИЕ: чтение PSR сбрасывает поле LEC в 7. Поэтому читаем PSR
+ * только здесь (состояние узла) и в HAL_FDCAN_ErrorCallback (LEC). */
+static void CanTask_SampleSlow(uint8_t channel_id, FDCAN_HandleTypeDef *hfdcan)
 {
-    can_channel_ctx_t *ctx = &g_channels[channel_id];
-    uint32_t now;
-    uint32_t irq;
-    uint32_t ok;
-    uint32_t drop;
+    volatile FDCAN_DiagStats_t *st = &can_stats[channel_id];
+    uint32_t psr = hfdcan->Instance->PSR;
+    uint32_t rxf0s = hfdcan->Instance->RXF0S;
+    uint32_t fill = (rxf0s & FDCAN_RXF0S_F0FL_Msk) >> FDCAN_RXF0S_F0FL_Pos;
 
-    if (!ctx->started) { return; }
+    if (fill > st->fifo_fill_max) { st->fifo_fill_max = fill; }
 
-    now = osKernelGetTickCount();
-    if ((now - ctx->report_last_ms) < CAN_REPORT_PERIOD_MS) { return; }
-    ctx->report_last_ms += CAN_REPORT_PERIOD_MS;
-
-    irq  = ctx->rx_irq_count;
-    ok   = ctx->rx_ok_count;
-    drop = ctx->rx_queue_drop_count;
-
-    LOG_INFO("[CAN] ch%u 10s report t=%lu s: from_bus(irq) +%lu total=%lu | "
-                    "isr_ok +%lu total=%lu | queue_drop +%lu total=%lu | fifo_fill_max=%lu/8\r\n",
-                    (unsigned)channel_id,
-                    (unsigned long)((now - ctx->report_start_ms) / 1000U),
-                    (unsigned long)(irq - ctx->rep_irq), (unsigned long)irq,
-                    (unsigned long)(ok - ctx->rep_ok), (unsigned long)ok,
-                    (unsigned long)(drop - ctx->rep_drop), (unsigned long)drop,
-                    (unsigned long)ctx->rx_fifo_fill_max);
-
-    ctx->rep_irq = irq;
-    ctx->rep_ok = ok;
-    ctx->rep_drop = drop;
+    st->bus_off        = (psr & FDCAN_PSR_BO_Msk) ? 1U : 0U;
+    st->error_passive  = (psr & FDCAN_PSR_EP_Msk) ? 1U : 0U;
+    st->warning_status = (psr & FDCAN_PSR_EW_Msk) ? 1U : 0U;
 }
 
 static void CanTask(void *argument)
@@ -608,7 +492,8 @@ static void CanTask(void *argument)
     can_msg_t can_msg;
     FDCAN_TxHeaderTypeDef tx_hdr;
     uint8_t tx_data[8];
-
+    uint32_t last_hw_sample_ms = 0U;
+    uint32_t fifo_full_since = 0U;
     uint32_t last_rx_queue_drop_count = 0;
 
     LOG_INFO("[CAN] ch%u CanTask started\r\n", (unsigned)channel_id);
@@ -619,40 +504,35 @@ static void CanTask(void *argument)
 
     for (;;)
     {
-        /* 0. Опрос аппаратных счётчиков: быстрый (ошибки, каждую итерацию)
-         *    и медленный (FIFO, состояние шины, раз в 100 мс). Только чтение. */
-        CanTask_SampleErrCounter(channel_id, hfdcan);
-        CanTask_SampleHw(channel_id, hfdcan);
-        CanTask_ReportPeriodic(channel_id);
+        /* 0. Опрос регистров. ECR -- каждую итерацию (CEL быстро сбрасывается).
+         *    PSR/RXF0S -- раз в 100 мс. Только чтение, поведение CAN не меняется. */
+        CanTask_SampleEcr(channel_id, hfdcan);
+        {
+            uint32_t now = osKernelGetTickCount();
+            if ((now - last_hw_sample_ms) >= HWSTAT_SAMPLE_PERIOD_MS)
+            {
+                last_hw_sample_ms = now;
+                CanTask_SampleSlow(channel_id, hfdcan);
+            }
+        }
 
-        /* 1. ПЕРВЫМ ДЕЛОМ проверяем, есть ли место в TX FIFO.
-         *    Если нет -- НЕ забираем кадр из core_to_can_queue, спим 1 мс,
-         *    повторяем. Это и есть back-pressure: core_to_can_queue
-         *    заполняется, CoreTask видит CORE_CMD_RETRY, eth_to_core_queue
-         *    заполняется, ClientHandler не может положить, кредит не
-         *    начисляется, TCP-окно закрыто, ПК ждёт. */
+        /* 1. ПЕРВЫМ ДЕЛОМ проверяем место в TX FIFO. Если нет -- кадр из
+         *    core_to_can_queue НЕ забираем (back-pressure, см. шапку). */
         if (HAL_FDCAN_GetTxFifoFreeLevel(hfdcan) == 0U)
         {
-            g_channels[channel_id].tx_fifo_full_count++;
+            can_stats[channel_id].tx_full++;
 
-            /* Проверка на bus-off / аварию: если FIFO полон слишком долго
-             * (например, > 500 мс), шина скорее всего в bus-off или
-             * физически нет партнёра. Сообщаем, но НЕ отбрасываем кадр --
-             * пусть CoreTask держит pending_cmd, а верхний уровень
-             * (idle timeout / пользователь) решит, что делать. */
             {
-                static uint32_t fifo_full_since = 0;
                 uint32_t now = osKernelGetTickCount();
 
-                if ((fifo_full_since == 0U) ||
-                    ((now - fifo_full_since) > 500U))
+                if ((fifo_full_since == 0U) || ((now - fifo_full_since) > 500U))
                 {
-                    if ((g_channels[channel_id].tx_fifo_full_count % 2000U) == 0U)
+                    if ((can_stats[channel_id].tx_full % 2000U) == 0U)
                     {
                         LOG_DBG("[CAN] ch%u WARNING: TX FIFO full for >500ms "
                                         "(count=%lu) TXFQS=0x%08lX PSR=0x%08lX\r\n",
                                         (unsigned)channel_id,
-                                        (unsigned long)g_channels[channel_id].tx_fifo_full_count,
+                                        (unsigned long)can_stats[channel_id].tx_full,
                                         (unsigned long)hfdcan->Instance->TXFQS,
                                         (unsigned long)hfdcan->Instance->PSR);
                     }
@@ -663,76 +543,66 @@ static void CanTask(void *argument)
             osDelay(1);
             continue;
         }
+        fifo_full_since = 0U;
 
-        /* 2. Место в FIFO есть. Забираем кадр из core_to_can_queue
-         *    (не блокируясь: если пуста -- спим 1 мс). */
+        /* 2. Место есть. Забираем кадр из core_to_can_queue (не блокируясь). */
         if (osMessageQueueGet(core_to_can_queues[channel_id], &can_msg, NULL, 0) != osOK)
         {
             osDelay(1);
             continue;
         }
 
-        /* 3. Строим заголовок. */
+        /* 3. Заголовок. */
         memset(&tx_hdr, 0, sizeof(tx_hdr));
         memset(tx_data, 0, sizeof(tx_data));
 
         if (CanTask_BuildTxHeader(&can_msg.frame, &tx_hdr) != 0)
         {
             LOG_DBG("[CAN] ch%u ERROR: failed to build TX header\r\n", (unsigned)channel_id);
-            /* Кадр потерян (некорректный). Кредит НЕ начисляем -- это
-             * ошибка протокола, не back-pressure. Логируем. */
+            can_stats[channel_id].tx_drop++;
             EventLog_Add(EVLOG_CAN_TX_DROP, EVLOG_SRC_CHANNEL(channel_id), 1U);
             continue;
         }
 
         memcpy(tx_data, can_msg.frame.Data, can_msg.frame.Size);
 
-        /* 4. Отправляем. HAL_FDCAN_AddMessageToTxFifoQ НЕ блокируется --
-         *    возвращает HAL_OK или HAL_ERROR сразу. */
-        if (HAL_FDCAN_AddMessageToTxFifoQ(hfdcan, &tx_hdr, tx_data) != HAL_OK)
+        /* 4. Отправка в TX FIFO (не блокирующая). */
+        if (HAL_FDCAN_AddMessageToTxFifoQ(hfdcan, &tx_hdr, tx_data) == HAL_OK)
         {
-            g_channels[channel_id].add_message_fail_count++;
+            can_stats[channel_id].tx_ok++;
+        }
+        else
+        {
+            can_stats[channel_id].tx_drop++;
             EventLog_Add(EVLOG_CAN_TX_DROP, EVLOG_SRC_CHANNEL(channel_id), 1U);
 
-            if ((g_channels[channel_id].add_message_fail_count == 1U) ||
-                ((g_channels[channel_id].add_message_fail_count % 200U) == 0U))
+            if ((can_stats[channel_id].tx_drop == 1U) ||
+                ((can_stats[channel_id].tx_drop % 200U) == 0U))
             {
                 uint32_t err = HAL_FDCAN_GetError(hfdcan);
                 LOG_DBG("[CAN] ch%u ERROR: AddMessageToTxFifoQ failed (count=%lu) "
                                 "err=0x%08lX TXFQS=0x%08lX PSR=0x%08lX\r\n",
                                 (unsigned)channel_id,
-                                (unsigned long)g_channels[channel_id].add_message_fail_count,
+                                (unsigned long)can_stats[channel_id].tx_drop,
                                 (unsigned long)err,
                                 (unsigned long)hfdcan->Instance->TXFQS,
                                 (unsigned long)hfdcan->Instance->PSR);
             }
-
-            /* Кадр не ушёл. Кредит НЕ начисляем -- но и не блокируемся:
-             * пробуем на следующей итерации (FIFO может освободиться
-             * к тому времени). Но кадр УЖЕ вынут из очереди -- он потерян.
-             * В норме сюда не попадаем (проверили FreeLevel). */
             continue;
         }
 
-        /* 5. Кадр принят в TX FIFO. Начисляем кредит клиенту.
-         *    Это и есть "CAN -- мастер": пока кадр не в FIFO, кредит
-         *    не начислен, окно закрыто. */
+        /* 5. Кадр в TX FIFO -> начисляем кредит клиенту ("CAN -- мастер"). */
         if (can_msg.slcan_cmd_len != 0U)
         {
             ClientHandler_AddRecvCredit(can_msg.client_id, (uint32_t)can_msg.slcan_cmd_len);
             g_channels[channel_id].tx_credit_granted_bytes += can_msg.slcan_cmd_len;
             g_channels[channel_id].tx_credit_granted_frames++;
         }
-        else
-        {
-            /* slcan_cmd_len == 0 -- команда пришла не от клиента (например,
-             * синтетическая). Кредит не нужен. */
-        }
 
-        /* 6. Проверка молчаливых потерь RX. */
-        if (g_channels[channel_id].rx_queue_drop_count != last_rx_queue_drop_count)
+        /* 6. Молчаливые потери RX (для лога). */
+        if (can_stats[channel_id].rx_queue_drop != last_rx_queue_drop_count)
         {
-            last_rx_queue_drop_count = g_channels[channel_id].rx_queue_drop_count;
+            last_rx_queue_drop_count = can_stats[channel_id].rx_queue_drop;
             LOG_DBG("[CAN] ch%u ERROR: can_to_core_queue FULL -- RX frame(s) silently "
                             "dropped in ISR, total=%lu\r\n",
                             (unsigned)channel_id,
@@ -808,114 +678,261 @@ static int CanTask_FdcanRxToCanFrame(const FDCAN_RxHeaderTypeDef *rx_hdr,
     return 0;
 }
 
+/* ---------------------------------------------------------------------- */
+/* Колбэки HAL. Вызываются из HAL_FDCAN_IRQHandler (ISR, LINE0).           */
+/* ---------------------------------------------------------------------- */
+
+/* Parse_LEC_Code: разбор 3-битного кода ошибки (LEC или DLEC). */
+static void Parse_LEC_Code(uint32_t code, volatile FDCAN_DiagStats_t *st)
+{
+    switch (code)
+    {
+        case 1: st->err_stuff++; break; /* Stuff Error */
+        case 2: st->err_form++;  break; /* Form Error  */
+        case 3: st->err_ack++;   break; /* Ack Error   */
+        case 4: st->err_bit1++;  break; /* Bit1: передали 1, на шине 0 */
+        case 5: st->err_bit0++;  break; /* Bit0: передали 0, на шине 1 */
+        case 6: st->err_crc++;   break; /* CRC Error   */
+        default: break;                 /* 0 = нет ошибки, 7 = без изменений */
+    }
+}
+
+/* IR.PEA / IR.PED / IR.ELO / IR.WDI / IR.ARA -> этот колбэк (маска FDCAN_ERROR_MASK).
+ * Вызывается в конце HAL_FDCAN_IRQHandler, только если hfdcan->ErrorCode != 0. */
+void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef *hfdcan)
+{
+    int8_t ch = ChannelIdFromHandle(hfdcan);
+    if (ch < 0) { return; }
+
+    volatile FDCAN_DiagStats_t *st = &can_stats[ch];
+    uint32_t err = HAL_FDCAN_GetError(hfdcan);
+
+    /* ВАЖНО: HAL не сбрасывает ErrorCode сам. Без этой строки колбэк
+     * сработает снова на следующем прерывании FDCAN и посчитает ту же
+     * ошибку ещё раз. */
+    hfdcan->ErrorCode = HAL_FDCAN_ERROR_NONE;
+
+    if ((err & (HAL_FDCAN_ERROR_PROTOCOL_ARBT | HAL_FDCAN_ERROR_PROTOCOL_DATA)) != 0U)
+    {
+        /* PSR читаем ОДИН раз: чтение сбрасывает LEC/DLEC в 7. */
+        uint32_t psr = hfdcan->Instance->PSR;
+
+        if ((err & HAL_FDCAN_ERROR_PROTOCOL_ARBT) != 0U)
+        {
+            uint32_t lec = (psr & FDCAN_PSR_LEC_Msk) >> FDCAN_PSR_LEC_Pos;
+            st->pea++;
+            st->last_lec = lec;
+            Parse_LEC_Code(lec, st);
+        }
+
+        if ((err & HAL_FDCAN_ERROR_PROTOCOL_DATA) != 0U)
+        {
+            uint32_t dlec = (psr & FDCAN_PSR_DLEC_Msk) >> FDCAN_PSR_DLEC_Pos;
+            st->ped++;
+            st->last_lec = dlec;
+            Parse_LEC_Code(dlec, st);
+        }
+    }
+
+    if ((err & HAL_FDCAN_ERROR_LOG_OVERFLOW) != 0U) { st->elo++; }
+    if ((err & HAL_FDCAN_ERROR_RAM_WDG) != 0U)      { st->wdi++; }
+    if ((err & HAL_FDCAN_ERROR_RESERVED_AREA) != 0U){ st->ara++; }
+}
+
+/* IR.BO / IR.EP / IR.EW -> этот колбэк (маска FDCAN_ERROR_STATUS_MASK).
+ * Здесь НЕ читаем PSR (иначе сбросится LEC до ErrorCallback). */
+void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t ErrorStatusITs)
+{
+    int8_t ch = ChannelIdFromHandle(hfdcan);
+    if (ch < 0) { return; }
+
+    volatile FDCAN_DiagStats_t *st = &can_stats[ch];
+
+    if ((ErrorStatusITs & FDCAN_IT_BUS_OFF) != 0U)        { st->bus_off_count++; }
+    if ((ErrorStatusITs & FDCAN_IT_ERROR_PASSIVE) != 0U)  { st->err_passive_count++; }
+    if ((ErrorStatusITs & FDCAN_IT_ERROR_WARNING) != 0U)  { st->warn_count++; }
+}
+
+/* IR.RF0N (новый кадр) и IR.RF0L (потеря кадра) -> этот колбэк. */
 void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 {
     FDCAN_RxHeaderTypeDef rx_hdr;
-    uint8_t rx_data[8];
+    uint8_t rx_data[64];
     can_msg_t can_msg;
     int8_t channel_id;
 
     if (hfdcan == NULL) { return; }
+
+    channel_id = ChannelIdFromHandle(hfdcan);
+    if ((channel_id < 0) || (channel_id >= 2)) { return; }
+
+    volatile FDCAN_DiagStats_t *st = &can_stats[channel_id];
+
+    /* 1. Потеря кадра: FIFO0 был полон, кадр не записан. */
+    if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_MESSAGE_LOST) != 0U)
+    {
+        st->rx_fifo0_lost++;
+    }
+
     if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_NEW_MESSAGE) == 0U) { return; }
 
-    channel_id = ChannelIdFromHandle(hfdcan);
-    if (channel_id < 0) { return; }
+    st->rx_irq++;
 
-    g_channels[channel_id].rx_irq_count++;
-
-    memset(&rx_hdr, 0, sizeof(rx_hdr));
-    memset(rx_data, 0, sizeof(rx_data));
-    memset(&can_msg, 0, sizeof(can_msg));
-
-    if (HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rx_hdr, rx_data) != HAL_OK) { return; }
-
-    /* Диагностика: сколько кадров ещё осталось в RX FIFO0 после нашего одного
-     * чтения. Если > 0, ISR не успевает вычитывать (в очереди на вычитку
-     * остаются кадры, а прерывание пришло один раз). */
-    if ((hfdcan->Instance->RXF0S & 0x7FU) != 0U)
+    uint32_t fill_level = (hfdcan->Instance->RXF0S & FDCAN_RXF0S_F0FL_Msk) >> FDCAN_RXF0S_F0FL_Pos;
+    if (fill_level > 1U)
     {
-        g_channels[channel_id].rx_fifo_residual_count++;
+        st->rx_fifo_residual++;
     }
 
-    if (CanTask_FdcanRxToCanFrame(&rx_hdr, rx_data, &can_msg.frame) != 0) { return; }
-    if (can_to_core_queues[channel_id] == NULL) { return; }
-
-    g_channels[channel_id].rx_ok_count++;
-
-    /* RX-кадры не нуждаются в client_id/slcan_cmd_len -- оставляем 0. */
-    can_msg.client_id = 0;
-    can_msg.slcan_cmd_len = 0;
-
-    if (osMessageQueuePut(can_to_core_queues[channel_id], &can_msg, 0, 0) != osOK)
+    /* 2. Вычитываем ВСЕ кадры из RX FIFO0. */
+    while (HAL_FDCAN_GetRxFifoFillLevel(hfdcan, FDCAN_RX_FIFO0) > 0U)
     {
-        g_channels[channel_id].rx_queue_drop_count++;
-        EventLog_Add(EVLOG_CAN_RX_DROP, EVLOG_SRC_CHANNEL(channel_id), 1U);
+        if (HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rx_hdr, rx_data) != HAL_OK)
+        {
+            break;
+        }
+
+        if (CanTask_FdcanRxToCanFrame(&rx_hdr, rx_data, &can_msg.frame) != 0)
+        {
+            continue;
+        }
+
+        if (can_to_core_queues[channel_id] == NULL)
+        {
+            continue;
+        }
+
+        can_msg.client_id = 0;
+        can_msg.slcan_cmd_len = 0;
+
+        if (osMessageQueuePut(can_to_core_queues[channel_id], &can_msg, 0, 0) == osOK)
+        {
+            st->rx_ok++;
+        }
+        else
+        {
+            st->rx_queue_drop++;
+            EventLog_Add(EVLOG_CAN_RX_DROP, EVLOG_SRC_CHANNEL(channel_id), 1U);
+        }
     }
 }
 
-/* Прерывания об ошибках шины и переполнении FIFO. Вызываются HAL из
- * HAL_FDCAN_IRQHandler. Только считаем события, ничего не меняем. */
-void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t ErrorStatusITs)
+/* Не используются (RF1L и TEFL: FIFO1 не используется, TX events выключены).
+ * Оставлены, чтобы HAL имел куда звать и счётчики существовали. */
+void HAL_FDCAN_RxFifo1Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo1ITs)
 {
-    int8_t channel_id;
-
-    if (hfdcan == NULL) { return; }
-    channel_id = ChannelIdFromHandle(hfdcan);
-    if (channel_id < 0) { return; }
-
-    can_channel_ctx_t *ctx = &g_channels[channel_id];
-
-    if ((ErrorStatusITs & FDCAN_IT_BUS_OFF) != 0U)                    { ctx->bus_off_ev++; }
-    if ((ErrorStatusITs & FDCAN_IT_ERROR_WARNING) != 0U)              { ctx->warn_ev++; }
-    if ((ErrorStatusITs & FDCAN_IT_ERROR_PASSIVE) != 0U)              { ctx->passive_ev++; }
-    if ((ErrorStatusITs & FDCAN_IT_ARB_PROTOCOL_ERROR) != 0U)         { ctx->pea_ev++; }
-    if ((ErrorStatusITs & FDCAN_IT_DATA_PROTOCOL_ERROR) != 0U)        { ctx->ped_ev++; }
-    if ((ErrorStatusITs & FDCAN_IT_RX_FIFO0_MESSAGE_LOST) != 0U)      { ctx->fifo_lost_ev++; }
+    int8_t ch = ChannelIdFromHandle(hfdcan);
+    if (ch < 0) { return; }
+    if ((RxFifo1ITs & FDCAN_IT_RX_FIFO1_MESSAGE_LOST) != 0U) {
+        can_stats[ch].rx_fifo1_lost++;
+    }
 }
 
-/* Формирует строку со всеми счётчиками канала для сетевого ответа на "?".
- * Строка заканчивается на "\r\n". Возвращает число записанных байт
- * (0 при ошибке или если буфер мал). Вызывается из tcpip-потока: читает
- * volatile-счётчики, которые пишут ISR и CanTask. */
+void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t TxEventFifoITs)
+{
+    int8_t ch = ChannelIdFromHandle(hfdcan);
+    if (ch < 0) { return; }
+    if ((TxEventFifoITs & FDCAN_IT_TX_EVT_FIFO_ELT_LOST) != 0U) {
+        can_stats[ch].tx_event_lost++;
+    }
+}
+
+/* ---------------------------------------------------------------------- */
+/* Вывод для сетевого ответа на "?" (вызывается из stat_server).           */
+/* ---------------------------------------------------------------------- */
+
+/* Строка заканчивается на "\r\n". Возвращает длину (0 -- если не влезла в
+ * buf). STAT_LINE_MAX должен быть не меньше ~640 байт. */
 int CanTask_FormatStats(uint8_t channel_id, char *buf, size_t size)
 {
-    static const char *const state_name[4] = { "ACTIVE", "WARNING", "PASSIVE", "BUS_OFF" };
-    can_channel_ctx_t *ctx;
+    volatile FDCAN_DiagStats_t *st;
+    const char *state_str;
     int n;
 
-    if ((buf == NULL) || (size == 0U) || (channel_id >= NUM_CHANNELS)) { return 0; }
-    ctx = &g_channels[channel_id];
+    if ((buf == NULL) || (size == 0U) || (channel_id >= 2U)) { return 0; }
+    st = &can_stats[channel_id];
+
+    if (st->bus_off != 0U) {
+        state_str = "BUS_OFF";
+    } else if (st->error_passive != 0U) {
+        state_str = "PASSIVE";
+    } else if (st->warning_status != 0U) {
+        state_str = "WARNING";
+    } else {
+        state_str = "ACTIVE";
+    }
 
     n = snprintf(buf, size,
-                 "CH%u running=%u rx_irq=%lu rx_ok=%lu rx_queue_drop=%lu "
-                 "fifo_lost_ev=%lu fifo_lost_samples=%lu fifo_residual=%lu fifo_fill_max=%lu "
-                 "err_frames=%lu rec_now=%lu tec_now=%lu rec_max=%lu tec_max=%lu "
-                 "state=%s bus_off_ev=%lu warn_ev=%lu passive_ev=%lu pea_ev=%lu ped_ev=%lu "
-                 "last_lec=%lu tx_fifo_full=%lu add_fail=%lu\r\n",
+                 "CH%u state=%s tec=%lu rec=%lu tec_max=%lu rec_max=%lu err_frames=%lu last_lec=%lu "
+                 "rx_ok=%lu rx_q_drop=%lu rx_irq=%lu rx_resid=%lu fifo_fill_max=%lu "
+                 "fifo0_lost=%lu fifo1_lost=%lu "
+                 "tx_ok=%lu tx_drop=%lu tx_full=%lu tx_evt_lost=%lu "
+                 "pea=%lu ped=%lu elo=%lu wdi=%lu ara=%lu "
+                 "err_stuff=%lu err_form=%lu err_ack=%lu err_bit1=%lu err_bit0=%lu err_crc=%lu "
+                 "warn_cnt=%lu passive_cnt=%lu bus_off_cnt=%lu\r\n",
                  (unsigned)channel_id,
-                 (unsigned)ctx->started,
-                 (unsigned long)ctx->rx_irq_count,
-                 (unsigned long)ctx->rx_ok_count,
-                 (unsigned long)ctx->rx_queue_drop_count,
-                 (unsigned long)ctx->fifo_lost_ev,
-                 (unsigned long)ctx->rx_fifo_lost_samples,
-                 (unsigned long)ctx->rx_fifo_residual_count,
-                 (unsigned long)ctx->rx_fifo_fill_max,
-                 (unsigned long)ctx->err_frames,
-                 (unsigned long)ctx->rec_now,
-                 (unsigned long)ctx->tec_now,
-                 (unsigned long)ctx->rec_max,
-                 (unsigned long)ctx->tec_max,
-                 state_name[ctx->state_cached & 0x3U],
-                 (unsigned long)ctx->bus_off_ev,
-                 (unsigned long)ctx->warn_ev,
-                 (unsigned long)ctx->passive_ev,
-                 (unsigned long)ctx->pea_ev,
-                 (unsigned long)ctx->ped_ev,
-                 (unsigned long)ctx->last_lec,
-                 (unsigned long)ctx->tx_fifo_full_count,
-                 (unsigned long)ctx->add_message_fail_count);
+                 state_str,
+                 (unsigned long)st->tec,
+                 (unsigned long)st->rec,
+                 (unsigned long)st->tec_max,
+                 (unsigned long)st->rec_max,
+                 (unsigned long)st->err_frames,
+                 (unsigned long)st->last_lec,
+                 (unsigned long)st->rx_ok,
+                 (unsigned long)st->rx_queue_drop,
+                 (unsigned long)st->rx_irq,
+                 (unsigned long)st->rx_fifo_residual,
+                 (unsigned long)st->fifo_fill_max,
+                 (unsigned long)st->rx_fifo0_lost,
+                 (unsigned long)st->rx_fifo1_lost,
+                 (unsigned long)st->tx_ok,
+                 (unsigned long)st->tx_drop,
+                 (unsigned long)st->tx_full,
+                 (unsigned long)st->tx_event_lost,
+                 (unsigned long)st->pea,
+                 (unsigned long)st->ped,
+                 (unsigned long)st->elo,
+                 (unsigned long)st->wdi,
+                 (unsigned long)st->ara,
+                 (unsigned long)st->err_stuff,
+                 (unsigned long)st->err_form,
+                 (unsigned long)st->err_ack,
+                 (unsigned long)st->err_bit1,
+                 (unsigned long)st->err_bit0,
+                 (unsigned long)st->err_crc,
+                 (unsigned long)st->warn_count,
+                 (unsigned long)st->err_passive_count,
+                 (unsigned long)st->bus_off_count);
 
     if ((n < 0) || ((size_t)n >= size)) { return 0; }
     return n;
+}
+
+/* Пишет статистику канала прямо в buf (STAT_BIN_SIZE байт, выровнен по 4) */
+void CanTask_PackStats(uint8_t channel_id, uint8_t *buf)
+{
+    volatile FDCAN_DiagStats_t *st = &can_stats[channel_id];
+    uint32_t *w = (uint32_t *)&buf[8];
+
+    buf[0] = 'S';  buf[1] = 'T';  buf[2] = STAT_BIN_VERSION;
+    buf[3] = channel_id;  buf[4] = STAT_BIN_FIELDS;
+    buf[5] = 0;  buf[6] = 0;  buf[7] = 0;
+
+    w[0]  = st->tec;             w[1]  = st->rec;
+    w[2]  = st->tec_max;         w[3]  = st->rec_max;
+    w[4]  = st->err_frames;      w[5]  = st->last_lec;
+    w[6]  = st->rx_ok;           w[7]  = st->rx_queue_drop;
+    w[8]  = st->rx_irq;          w[9]  = st->rx_fifo_residual;
+    w[10] = st->fifo_fill_max;   w[11] = st->rx_fifo0_lost;
+    w[12] = st->rx_fifo1_lost;   w[13] = st->tx_ok;
+    w[14] = st->tx_drop;         w[15] = st->tx_full;
+    w[16] = st->tx_event_lost;   w[17] = st->pea;
+    w[18] = st->ped;             w[19] = st->elo;
+    w[20] = st->wdi;             w[21] = st->ara;
+    w[22] = st->err_stuff;       w[23] = st->err_form;
+    w[24] = st->err_ack;         w[25] = st->err_bit1;
+    w[26] = st->err_bit0;        w[27] = st->err_crc;
+    w[28] = st->warn_count;      w[29] = st->err_passive_count;
+    w[30] = st->bus_off_count;   w[31] = st->bus_off;
+    w[32] = st->error_passive;   w[33] = st->warning_status;
 }

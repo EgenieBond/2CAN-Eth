@@ -122,6 +122,9 @@ void HAL_FDCAN_MspInit(FDCAN_HandleTypeDef* hfdcan)
     HAL_NVIC_SetPriority(FDCAN1_IT0_IRQn, 5, 0);
     HAL_NVIC_EnableIRQ(FDCAN1_IT0_IRQn);
 
+    HAL_NVIC_SetPriority(FDCAN1_IT1_IRQn, 6, 0);
+    HAL_NVIC_EnableIRQ(FDCAN1_IT1_IRQn);
+
   /* USER CODE END FDCAN1_MspInit 1 */
   }
   else if(hfdcan->Instance==FDCAN2)
@@ -152,6 +155,9 @@ void HAL_FDCAN_MspInit(FDCAN_HandleTypeDef* hfdcan)
     /* Тот же критичный фикс, что и для FDCAN1 -- см. комментарий выше. */
     HAL_NVIC_SetPriority(FDCAN2_IT0_IRQn, 5, 0);
     HAL_NVIC_EnableIRQ(FDCAN2_IT0_IRQn);
+
+    HAL_NVIC_SetPriority(FDCAN2_IT1_IRQn, 6, 0);
+	HAL_NVIC_EnableIRQ(FDCAN2_IT1_IRQn);
 
   /* USER CODE END FDCAN2_MspInit 1 */
   }
